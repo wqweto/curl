@@ -80,8 +80,9 @@
  */
 
 #if !defined(CURL_DISABLE_PARSEDATE) || !defined(CURL_DISABLE_FTP) || \
-  !defined(CURL_DISABLE_FILE) || defined(USE_GNUTLS)
-/* These names are also used by FTP and FILE code */
+  !defined(CURL_DISABLE_FILE) || !defined(CURL_DISABLE_VNC) || \
+  defined(USE_GNUTLS)
+/* These names are also used by FTP, FILE and VNC code */
 const char * const Curl_wkday[] = {
   "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"
 };
