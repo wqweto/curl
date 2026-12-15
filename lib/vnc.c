@@ -58,7 +58,10 @@
 #define RFB_BELL               2
 #define RFB_SERVER_CUT_TEXT    3
 #define RFB_KEEPALIVE          13
+#define RFB_FILE_TRANSFER      7 /* Ultra, in both directions */
 #define RFB_TIGHT              0xFC /* first byte of the TIGHT_* codes */
+
+#define RFB_SET_ENCODINGS      2 /* client message */
 
 #define RFB_RECT_LEN           12 /* header of a rectangle */
 #define RFB_ENC_DESKTOP_SIZE   0xFFFFFF21 /* -223, has no data */
@@ -82,7 +85,36 @@
 #define TIGHT_DATA_LEN        9  /* compression level and two sizes */
 #define TIGHT_ENTRY_LEN       22 /* directory entry without the name */
 #define TIGHT_DOWNLOAD_BLOCK  (256 * 1024)
-#define TIGHT_UPLOAD_BLOCK    (64 * 1024)
+
+/* content types of the Ultra file transfer */
+#define ULTRA_DIR_REQUEST     1
+#define ULTRA_DIR_PACKET      2
+#define ULTRA_FILE_REQUEST    3
+#define ULTRA_FILE_HEADER     4
+#define ULTRA_FILE_PACKET     5
+#define ULTRA_FILE_END        6
+#define ULTRA_ABORT           7
+#define ULTRA_FILE_OFFER      8
+#define ULTRA_FILE_ACCEPT     9
+#define ULTRA_CHECKSUMS       12
+#define ULTRA_ACCESS          14
+#define ULTRA_VERSION         17
+
+/* content parameters of ULTRA_DIR_REQUEST and ULTRA_DIR_PACKET */
+#define ULTRA_DIR_CONTENT     1
+#define ULTRA_DIR_DRIVES      2
+#define ULTRA_DIR_UNICODE     0x8000
+
+#define ULTRA_HEAD_LEN        12 /* message header */
+#define ULTRA_PACKET          8192 /* servers ignore larger blocks */
+#define ULTRA_TIME_LEN        17 /* ",MM/DD/YYYY HH:MM" */
+
+/* the WIN32_FIND_DATA structure */
+#define ULTRA_FIND_NAME       44 /* offset of the name */
+#define ULTRA_ATTR_DIRECTORY  0x10
+#define ULTRA_MAX_NAME        (2 * VNC_MAX_HEAD) /* as UTF-8 */
+
+#define VNC_UPLOAD_BLOCK      (64 * 1024)
 
 #define VNC_VERSION_LEN   12 /* "RFB 003.008\n" */
 #define VNC_INIT_LEN      24 /* ServerInit without the name */
@@ -92,10 +124,13 @@
 #define VNC_MAX_CAPS      1024
 #define VNC_MAX_TEXT      1024 /* the rest of an error text is ignored */
 
+#define VNC_MAX_SKIP      100 /* messages to skip in one go */
 #define VNC_MAX_LIST      (16 * 1024 * 1024) /* a directory listing */
 #define VNC_MAX_LINE      (17 * 1024 * 1024) /* a line of output */
 
-#define VNC_MAX_HEAD      256 /* fits a list with 255 security types */
+/* fits a list with 255 security types, a Windows directory entry and the
+   name of a file */
+#define VNC_MAX_HEAD      1024
 #define VNC_MAX_SEND      (1024 * 1024)
 
 typedef enum {
@@ -123,7 +158,17 @@ typedef enum {
   VNC_DATA,         /* download: wait for file data */
   VNC_DATAHEAD,     /* download: size of the file data */
   VNC_DATAEND,      /* download: end of the file */
-  VNC_UPLOAD        /* upload in progress */
+  VNC_UPLOAD,       /* upload in progress */
+
+  VNC_UACCESS,      /* Ultra: wait for permission */
+  VNC_ULIST,        /* Ultra: wait for a directory listing */
+  VNC_UNEXT,        /* Ultra: wait for a directory entry */
+  VNC_UENTRY,       /* Ultra: a directory entry */
+  VNC_UDRIVES,      /* Ultra: wait for a list of drives */
+  VNC_UDRIVELIST,   /* Ultra: a list of drives */
+  VNC_UFILE,        /* Ultra: wait for a download to start */
+  VNC_UFILENAME,    /* Ultra: name, time and size of the download */
+  VNC_UOFFER        /* Ultra: wait for an upload to start */
 } vncstate;
 
 /* the file transfer protocol */
@@ -153,6 +198,7 @@ struct vnc_conn {
   unsigned int capno;        /* Tight: index of the next capability */
   unsigned int rects;        /* rectangles left in a framebuffer update */
   char *path;                /* decoded path without a slash at the end */
+  char *winpath;             /* Ultra: the path in Windows format */
   struct dynbuf list;        /* directory listing */
   size_t left;               /* bytes left in the current block */
   curl_off_t filesize;       /* size, when 'found' */
@@ -161,6 +207,9 @@ struct vnc_conn {
   uint32_t requested;        /* download: size of the requested block */
   uint32_t ack;              /* upload: the message to wait for or zero */
   size_t taken;              /* upload: bytes sent, but not reported yet */
+  unsigned int uparam;       /* Ultra: content parameter of the message */
+  uint32_t usize;            /* Ultra: size field of the message */
+  uint32_t ulen;             /* Ultra: length of the data in the message */
   BIT(tight);                /* Tight security type in use */
   BIT(ultra);                /* UltraVNC server */
   BIT(auth_none);            /* Tight: auth type "none" is offered */
@@ -173,6 +222,9 @@ struct vnc_conn {
   BIT(found_dir);            /* and it is a directory */
   BIT(transfer);             /* download has started */
   BIT(eos);                  /* got the end of the file */
+  BIT(utf8);                 /* Ultra: the server uses UTF-8 names */
+  BIT(listed);               /* Ultra: got the end of a listing */
+  BIT(failed);               /* Ultra: there is no listing */
 };
 
 static void vnc_conn_dtor(const void *key, size_t klen, void *entry)
@@ -183,6 +235,7 @@ static void vnc_conn_dtor(const void *key, size_t klen, void *entry)
   curlx_dyn_free(&vc->sendbuf);
   curlx_dyn_free(&vc->list);
   curlx_free(vc->path);
+  curlx_free(vc->winpath);
   curlx_free(vc);
 }
 
@@ -209,6 +262,12 @@ static uint32_t vnc_get32(const uint8_t *p)
 static unsigned int vnc_get16(const uint8_t *p)
 {
   return ((unsigned int)p[0] << 8) | p[1];
+}
+
+static uint32_t vnc_getle32(const uint8_t *p)
+{
+  return ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) |
+    ((uint32_t)p[1] << 8) | p[0];
 }
 
 /* Returns -1 for a value that does not fit */
@@ -811,17 +870,25 @@ static CURLcode vnc_pollset(struct Curl_easy *data, struct easy_pollset *ps)
  * Messages from the server
  **************************************************************************/
 
-/* Read the start of the next file transfer message and return its 32-bit code.
-   Other messages that the server may send at any time are skipped. */
+/* Read the start of the next file transfer message and return its 32-bit code
+   for Tight and its content type for Ultra. Other messages that the server may
+   send at any time are skipped. */
 static CURLcode vnc_msg(struct Curl_easy *data, struct vnc_conn *vc,
                         uint32_t *pcode)
 {
   const uint8_t *h = vc->head;
+  int count = 0;
   for(;;) {
     uint32_t len;
     CURLcode result = vnc_skip(data, vc);
     if(result)
       return result;
+
+    if(count++ == VNC_MAX_SKIP) {
+      /* do not let a server keep us here */
+      Curl_multi_mark_dirty(data);
+      return CURLE_AGAIN;
+    }
 
     if(vc->rects) {
       /* no update is ever requested, there must be no pixels in it */
@@ -840,6 +907,11 @@ static CURLcode vnc_msg(struct Curl_easy *data, struct vnc_conn *vc,
     result = vnc_head(data, vc, 1);
     if(result)
       return result;
+
+    if(h[0] == ((vc->ft == VNC_FT_ULTRA) ? RFB_TIGHT : RFB_FILE_TRANSFER)) {
+      failf(data, "Unexpected VNC file transfer message");
+      return CURLE_WEIRD_SERVER_REPLY;
+    }
 
     switch(h[0]) {
     case RFB_FRAMEBUFFER_UPDATE:
@@ -866,6 +938,22 @@ static CURLcode vnc_msg(struct Curl_easy *data, struct vnc_conn *vc,
         /* negative for the extended clipboard */
         len = ~len + 1;
       vc->skip = (curl_off_t)len;
+      break;
+    case RFB_FILE_TRANSFER:
+      result = vnc_head(data, vc, ULTRA_HEAD_LEN);
+      if(result)
+        return result;
+      vc->uparam = h[2] | ((unsigned int)h[3] << 8);
+      vc->usize = vnc_get32(&h[4]);
+      vc->ulen = vnc_get32(&h[8]);
+      if(h[1] != ULTRA_VERSION) {
+        *pcode = h[1];
+        vc->headlen = 0;
+        return CURLE_OK;
+      }
+      vc->skip = (curl_off_t)vc->ulen;
+      if(vc->uparam >= 4)
+        vc->utf8 = TRUE;
       break;
     case RFB_TIGHT:
       result = vnc_head(data, vc, 4);
@@ -1060,41 +1148,40 @@ static CURLcode tight_entry(const uint8_t *buf, size_t len, size_t *poffset,
   return CURLE_OK;
 }
 
-/* Search the listing of the parent for the file in the URL. The name matches
-   regardless of case if there is no exact match, like on the server. */
+/* Check if this is the file to find. The name matches regardless of case if
+   there is no exact match, like on the server. */
+static void vnc_match_entry(struct vnc_conn *vc, const struct vnc_entry *e,
+                            const char *name)
+{
+  bool exact;
+  if((e->namelen != strlen(name)) ||
+     !curl_strnequal(e->name, name, e->namelen))
+    return;
+  exact = !memcmp(e->name, name, e->namelen);
+  if(exact || !vc->found) {
+    vc->found = TRUE;
+    vc->found_dir = e->dir;
+    vc->filesize = e->size;
+    vc->mtime = e->mtime;
+  }
+}
+
+/* Search the listing of the parent for the file in the URL */
 static CURLcode tight_stat_search(struct Curl_easy *data, struct vnc_conn *vc)
 {
   const uint8_t *buf = curlx_dyn_uptr(&vc->list);
   size_t len = curlx_dyn_len(&vc->list);
   size_t offset = 4;
-  const char *name = strrchr(vc->path, '/');
-  size_t namelen;
   uint32_t count;
-
-  if(!name)
-    return CURLE_FAILED_INIT;
-  name++;
-  namelen = strlen(name);
 
   for(count = vnc_get32(buf); count; count--) {
     struct vnc_entry e;
-    bool exact;
     CURLcode result = tight_entry(buf, len, &offset, &e);
     if(result) {
       failf(data, "Malformed VNC directory listing");
       return result;
     }
-    if((e.namelen != namelen) || !curl_strnequal(e.name, name, namelen))
-      continue;
-    exact = !memcmp(e.name, name, namelen);
-    if(exact || !vc->found) {
-      vc->found = TRUE;
-      vc->found_dir = e.dir;
-      vc->filesize = e.size;
-      vc->mtime = e.mtime;
-    }
-    if(exact)
-      break;
+    vnc_match_entry(vc, &e, strrchr(vc->path, '/') + 1);
   }
   return CURLE_OK;
 }
@@ -1221,6 +1308,18 @@ static void vnc_finish(struct Curl_easy *data, struct vnc_conn *vc)
   vnc_state(vc, VNC_STOP);
 }
 
+static void vnc_start_sending(struct Curl_easy *data, struct vnc_conn *vc,
+                              Curl_send *do_send)
+{
+  if(data->state.infilesize > 0)
+    Curl_pgrsSetUploadSize(data, data->state.infilesize);
+  data->conn->do_send = do_send;
+  Curl_xfer_setup_send(data);
+  vnc_state(vc, VNC_UPLOAD);
+  /* there is nothing to wait for */
+  Curl_multi_mark_dirty(data);
+}
+
 /* Skip the first part of the data to upload */
 static CURLcode vnc_seek_input(struct Curl_easy *data, curl_off_t offset)
 {
@@ -1257,7 +1356,7 @@ static CURLcode vnc_seek_input(struct Curl_easy *data, curl_off_t offset)
   return CURLE_OK;
 }
 
-static CURLcode vnc_start_upload(struct Curl_easy *data, struct vnc_conn *vc)
+static CURLcode tight_start_upload(struct Curl_easy *data, struct vnc_conn *vc)
 {
   curl_off_t offset = 0;
   bool create = TRUE;
@@ -1296,7 +1395,7 @@ static CURLcode vnc_start_upload(struct Curl_easy *data, struct vnc_conn *vc)
   return tight_upload_start(vc, offset, create);
 }
 
-static CURLcode vnc_start_download(struct Curl_easy *data,
+static CURLcode tight_start_download(struct Curl_easy *data,
                                    struct vnc_conn *vc)
 {
   if(vc->statting) {
@@ -1336,7 +1435,7 @@ static CURLcode vnc_start_download(struct Curl_easy *data,
   return tight_download_start(data, vc);
 }
 
-static CURLcode vnc_st_list(struct Curl_easy *data, struct vnc_conn *vc)
+static CURLcode tight_st_list(struct Curl_easy *data, struct vnc_conn *vc)
 {
   uint32_t code;
   uint32_t size;
@@ -1385,7 +1484,7 @@ static CURLcode vnc_st_list(struct Curl_easy *data, struct vnc_conn *vc)
     result = tight_stat_search(data, vc);
     if(!result)
       result = data->state.upload ?
-        vnc_start_upload(data, vc) : vnc_start_download(data, vc);
+        tight_start_upload(data, vc) : tight_start_download(data, vc);
   }
   else {
     vnc_finish(data, vc);
@@ -1395,12 +1494,12 @@ static CURLcode vnc_st_list(struct Curl_easy *data, struct vnc_conn *vc)
   return result;
 }
 
-static CURLcode vnc_recv(struct Curl_easy *data, char *buf, size_t len,
-                         size_t *pnread);
-static CURLcode vnc_send(struct Curl_easy *data, const uint8_t *buf,
-                         size_t blen, bool eos, size_t *pnwritten);
+static CURLcode tight_recv(struct Curl_easy *data, char *buf, size_t len,
+                           size_t *pnread);
+static CURLcode tight_send(struct Curl_easy *data, const uint8_t *buf,
+                           size_t blen, bool eos, size_t *pnwritten);
 
-static CURLcode vnc_st_dlstart(struct Curl_easy *data, struct vnc_conn *vc)
+static CURLcode tight_st_dlstart(struct Curl_easy *data, struct vnc_conn *vc)
 {
   uint32_t code;
   CURLcode result = vnc_msg(data, vc, &code);
@@ -1411,13 +1510,13 @@ static CURLcode vnc_st_dlstart(struct Curl_easy *data, struct vnc_conn *vc)
   if(code != TIGHT_DOWNLOAD_START_REPLY)
     return vnc_bad_reply(data, code);
 
-  data->conn->do_recv = vnc_recv;
+  data->conn->do_recv = tight_recv;
   Curl_xfer_setup_recv(data, -1);
   vc->transfer = TRUE;
   return tight_download_next(data, vc);
 }
 
-static CURLcode vnc_st_ulstart(struct Curl_easy *data, struct vnc_conn *vc)
+static CURLcode tight_st_ulstart(struct Curl_easy *data, struct vnc_conn *vc)
 {
   uint32_t code;
   CURLcode result = vnc_msg(data, vc, &code);
@@ -1428,14 +1527,656 @@ static CURLcode vnc_st_ulstart(struct Curl_easy *data, struct vnc_conn *vc)
   if(code != TIGHT_UPLOAD_START_REPLY)
     return vnc_bad_reply(data, code);
 
-  if(data->state.infilesize > 0)
-    Curl_pgrsSetUploadSize(data, data->state.infilesize);
-  data->conn->do_send = vnc_send;
-  Curl_xfer_setup_send(data);
-  vnc_state(vc, VNC_UPLOAD);
-  /* there is nothing to wait for */
-  Curl_multi_mark_dirty(data);
+  vnc_start_sending(data, vc, tight_send);
   return CURLE_OK;
+}
+
+/***************************************************************************
+ * Ultra file transfer
+ *
+ * All messages have the same 12 byte header: the message type, the content
+ * type, 16 bits of parameter in little-endian order, the size and the length
+ * of the data that follows. Here, the server sends a file without being asked
+ * for every block and there is no reply to uploaded data.
+ **************************************************************************/
+
+static CURLcode ultra_add(struct vnc_conn *vc, uint8_t type,
+                          unsigned int param, uint32_t size,
+                          const void *buf, size_t len)
+{
+  uint8_t h[4];
+  CURLcode result;
+  h[0] = RFB_FILE_TRANSFER;
+  h[1] = type;
+  h[2] = (uint8_t)(param & 0xff);
+  h[3] = (uint8_t)((param >> 8) & 0xff);
+  result = curlx_dyn_addn(&vc->sendbuf, h, sizeof(h));
+  if(!result)
+    result = vnc_add32(vc, size);
+  if(!result)
+    result = vnc_add32(vc, (uint32_t)len);
+  if(!result && len)
+    result = curlx_dyn_addn(&vc->sendbuf, buf, len);
+  return result;
+}
+
+static CURLcode ultra_malformed(struct Curl_easy *data)
+{
+  failf(data, "Malformed VNC file transfer message");
+  return CURLE_WEIRD_SERVER_REPLY;
+}
+
+static CURLcode ultra_write_failed(struct Curl_easy *data,
+                                   struct vnc_conn *vc)
+{
+  failf(data, "VNC server failed to write '%s'", vc->path);
+  return CURLE_UPLOAD_FAILED;
+}
+
+/* Convert to a Windows path, directories end with a backslash. The path is
+   empty for the list of drives. */
+static CURLcode ultra_path(struct vnc_conn *vc)
+{
+  const char *src = vc->path;
+  size_t len;
+  size_t i;
+
+  if(src[1] != '/')
+    src++; /* otherwise this is the start of a network path */
+  len = strlen(src);
+  vc->winpath = curlx_malloc(len + 2);
+  if(!vc->winpath)
+    return CURLE_OUT_OF_MEMORY;
+  for(i = 0; i < len; i++)
+    vc->winpath[i] = (char)((src[i] == '/') ? '\\' : src[i]);
+  if(vc->isdir && len)
+    vc->winpath[i++] = '\\';
+  vc->winpath[i] = 0;
+  return CURLE_OK;
+}
+
+/* Ask for permission. Without it, the server silently ignores everything. */
+static CURLcode ultra_start(struct Curl_easy *data, struct vnc_conn *vc)
+{
+  static const uint8_t encodings[] = {
+    RFB_SET_ENCODINGS, 0, 0, 2, /* number of encodings */
+    0, 0, 0, 0,                 /* raw */
+    0xff, 0xff, 0x80, 0x02      /* file transfer protocol version */
+  };
+  CURLcode result;
+
+  if(data->state.upload) {
+    if(data->set.remote_append || data->state.resume_from) {
+      failf(data, "Ultra file transfer cannot append to or resume an upload");
+      return CURLE_BAD_DOWNLOAD_RESUME;
+    }
+    if(data->state.infilesize < 0) {
+      failf(data, "Ultra file transfer needs to know the upload size "
+            "in advance");
+      return CURLE_UPLOAD_FAILED;
+    }
+  }
+  else if(data->state.resume_from && !vc->isdir) {
+    failf(data, "Ultra file transfer can only start at the beginning "
+          "of a file");
+    return CURLE_BAD_DOWNLOAD_RESUME;
+  }
+
+  result = ultra_path(vc);
+  if(!result)
+    /* A server that knows this encoding replies with the version of the file
+       transfer protocol. Starting with version 4 all names are UTF-8. */
+    result = curlx_dyn_addn(&vc->sendbuf, encodings, sizeof(encodings));
+  if(!result)
+    result = ultra_add(vc, ULTRA_ABORT, 3, 0, NULL, 0);
+  vnc_state(vc, VNC_UACCESS);
+  return result;
+}
+
+static CURLcode ultra_list(struct vnc_conn *vc, size_t pathlen)
+{
+  vnc_state(vc, VNC_ULIST);
+  return ultra_add(vc, ULTRA_DIR_REQUEST,
+                   vc->utf8 ? (ULTRA_DIR_CONTENT | ULTRA_DIR_UNICODE) :
+                   ULTRA_DIR_CONTENT, 0, vc->winpath, pathlen);
+}
+
+static CURLcode ultra_offer(struct Curl_easy *data, struct vnc_conn *vc)
+{
+  struct dynbuf name;
+  struct tm tm;
+  curl_off_t size = data->state.infilesize;
+  CURLcode result = curlx_gmtime(time(NULL), &tm);
+
+  curlx_dyn_init(&name, VNC_MAX_SEND);
+  if(!result)
+    /* the server sets this as the modification time of the file */
+    result = curlx_dyn_addf(&name, "%s,%02d/%02d/%04d %02d:%02d",
+                            vc->winpath, tm.tm_mon + 1, tm.tm_mday,
+                            tm.tm_year + 1900, tm.tm_hour, tm.tm_min);
+  if(!result)
+    result = ultra_add(vc, ULTRA_FILE_OFFER, 0, (uint32_t)(size & 0xffffffff),
+                       curlx_dyn_ptr(&name), curlx_dyn_len(&name));
+  if(!result)
+    /* not included in the length */
+    result = vnc_add32(vc, (uint32_t)(size >> 32));
+  curlx_dyn_free(&name);
+  vnc_state(vc, VNC_UOFFER);
+  return result;
+}
+
+static CURLcode ultra_st_access(struct Curl_easy *data, struct vnc_conn *vc)
+{
+  uint32_t code;
+  CURLcode result = vnc_msg(data, vc, &code);
+  if(result)
+    return result;
+  if((code != ULTRA_ACCESS) && (code != ULTRA_ABORT))
+    return vnc_bad_reply(data, code);
+  vc->skip = (curl_off_t)vc->ulen;
+  if((code != ULTRA_ACCESS) || (vc->usize != 1)) {
+    failf(data, "VNC server does not allow file transfer");
+    return CURLE_REMOTE_ACCESS_DENIED;
+  }
+
+  if(data->state.upload)
+    return ultra_offer(data, vc);
+  if(!vc->isdir) {
+    vnc_state(vc, VNC_UFILE);
+    return ultra_add(vc, ULTRA_FILE_REQUEST, 0, 0 /* no compression */,
+                     vc->winpath, strlen(vc->winpath));
+  }
+  if(vc->winpath[0])
+    return ultra_list(vc, strlen(vc->winpath));
+  vnc_state(vc, VNC_UDRIVES);
+  return ultra_add(vc, ULTRA_DIR_REQUEST, ULTRA_DIR_DRIVES, 0, NULL, 0);
+}
+
+/* Convert UTF-16 in little-endian order to UTF-8. The output is three bytes
+   for each 16-bit unit at most. Returns its length. */
+static size_t ultra_utf8(const uint8_t *p, size_t units, char *out)
+{
+  unsigned char *o = (unsigned char *)out;
+  size_t i;
+  for(i = 0; i < units; i++) {
+    uint32_t c = p[i * 2] | ((uint32_t)p[(i * 2) + 1] << 8);
+    if(!c)
+      break;
+    if((c >= 0xD800) && (c < 0xE000)) {
+      uint32_t low = 0;
+      if((c < 0xDC00) && (i + 1 < units))
+        low = p[(i * 2) + 2] | ((uint32_t)p[(i * 2) + 3] << 8);
+      if((low >= 0xDC00) && (low < 0xE000)) {
+        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+        *o++ = (unsigned char)(0xF0 | (c >> 18));
+        *o++ = (unsigned char)(0x80 | ((c >> 12) & 0x3F));
+        *o++ = (unsigned char)(0x80 | ((c >> 6) & 0x3F));
+        *o++ = (unsigned char)(0x80 | (c & 0x3F));
+        i++;
+        continue;
+      }
+      c = 0xFFFD; /* replacement character */
+    }
+    if(c < 0x80)
+      *o++ = (unsigned char)c;
+    else {
+      if(c < 0x800)
+        *o++ = (unsigned char)(0xC0 | (c >> 6));
+      else {
+        *o++ = (unsigned char)(0xE0 | (c >> 12));
+        *o++ = (unsigned char)(0x80 | ((c >> 6) & 0x3F));
+      }
+      *o++ = (unsigned char)(0x80 | (c & 0x3F));
+    }
+  }
+  return (size_t)(o - (unsigned char *)out);
+}
+
+/* Convert a Windows FILETIME: units of 100 nanoseconds since 1601 */
+static time_t ultra_filetime(const uint8_t *p)
+{
+  curl_off_t secs = (curl_off_t)(((uint64_t)vnc_getle32(&p[4]) << 32 |
+                                  vnc_getle32(p)) / 10000000);
+  secs -= 11644473600LL;
+  if(secs < 0)
+    return 0;
+#if SIZEOF_TIME_T < 8
+  if(secs > TIME_T_MAX)
+    return TIME_T_MAX;
+#endif
+  return (time_t)secs;
+}
+
+/* Parse a WIN32_FIND_DATA, which is truncated after the name. 'name' must have
+   room for ULTRA_MAX_NAME bytes. */
+static void ultra_entry(const uint8_t *buf, size_t len, bool unicode,
+                        char *name, struct vnc_entry *e)
+{
+  size_t namelen = len - ULTRA_FIND_NAME;
+  const uint8_t *p = &buf[ULTRA_FIND_NAME];
+
+  e->dir = (buf[0] & ULTRA_ATTR_DIRECTORY) != 0;
+  e->mtime = ultra_filetime(&buf[20]);
+  e->size = (curl_off_t)(vnc_getle32(&buf[28]) & 0x7fffffff) << 32 |
+    (curl_off_t)vnc_getle32(&buf[32]);
+  e->name = name;
+  if(unicode)
+    e->namelen = ultra_utf8(p, namelen / 2, name);
+  else {
+    const uint8_t *nul = memchr(p, 0, namelen);
+    if(nul)
+      namelen = (size_t)(nul - p);
+    memcpy(name, p, namelen);
+    e->namelen = namelen;
+  }
+}
+
+static bool ultra_is_dots(const struct vnc_entry *e)
+{
+  return ((e->namelen == 1) && (e->name[0] == '.')) ||
+    ((e->namelen == 2) && (e->name[0] == '.') && (e->name[1] == '.'));
+}
+
+/* Go through the listing of a directory. It is either the output or, after an
+   upload, searched for the file. Sets 'vc->listed' at the end and 'vc->failed'
+   if there is no listing. */
+static CURLcode ultra_st_list(struct Curl_easy *data, struct vnc_conn *vc)
+{
+  uint32_t code;
+  CURLcode result;
+
+  if(vc->state != VNC_UENTRY) {
+    result = vnc_msg(data, vc, &code);
+    if(result)
+      return result;
+    if((code == ULTRA_ABORT) && vc->statting)
+      return ultra_write_failed(data, vc);
+    if(code != ULTRA_DIR_PACKET)
+      return vnc_bad_reply(data, code);
+    if(vc->state == VNC_ULIST) {
+      /* the name of the directory, it is empty for a failure and there is no
+         end then */
+      if(!vc->ulen) {
+        vc->failed = TRUE;
+        vc->listed = TRUE;
+      }
+      vc->skip = (curl_off_t)vc->ulen;
+      vnc_state(vc, VNC_UNEXT);
+      return CURLE_OK;
+    }
+    if(!vc->ulen) {
+      vc->listed = TRUE;
+      return CURLE_OK;
+    }
+    if((vc->ulen <= ULTRA_FIND_NAME) || (vc->ulen > sizeof(vc->head)))
+      return ultra_malformed(data);
+    vnc_state(vc, VNC_UENTRY);
+  }
+
+  result = vnc_head(data, vc, vc->ulen);
+  if(!result) {
+    char name[ULTRA_MAX_NAME];
+    struct vnc_entry e;
+    ultra_entry(vc->head, vc->ulen, (vc->uparam & ULTRA_DIR_UNICODE) != 0,
+                name, &e);
+    if(ultra_is_dots(&e))
+      ;
+    else if(vc->statting)
+      vnc_match_entry(vc, &e, strrchr(vc->path, '/') + 1);
+    else if(!data->req.no_body)
+      result = vnc_write_entry(data, &e, time(NULL));
+    vnc_state(vc, VNC_UNEXT);
+  }
+  return result;
+}
+
+static CURLcode ultra_st_output(struct Curl_easy *data, struct vnc_conn *vc)
+{
+  CURLcode result = ultra_st_list(data, vc);
+  if(!result && vc->listed) {
+    if(vc->failed) {
+      failf(data, "VNC server failed to list '%s'", vc->path);
+      return CURLE_REMOTE_FILE_NOT_FOUND;
+    }
+    vnc_finish(data, vc);
+  }
+  return result;
+}
+
+/* The drives are strings like "C:l", where the last letter is the type */
+static CURLcode ultra_st_drives(struct Curl_easy *data, struct vnc_conn *vc)
+{
+  CURLcode result;
+  size_t i;
+
+  if(vc->state == VNC_UDRIVES) {
+    uint32_t code;
+    result = vnc_msg(data, vc, &code);
+    if(result)
+      return result;
+    if(code != ULTRA_DIR_PACKET)
+      return vnc_bad_reply(data, code);
+    if(vc->ulen > sizeof(vc->head))
+      return ultra_malformed(data);
+    vnc_state(vc, VNC_UDRIVELIST);
+  }
+  result = vnc_head(data, vc, vc->ulen);
+  if(result)
+    return result;
+  for(i = 0; !result && !data->req.no_body && (i + 3 < vc->ulen); i += 4) {
+    struct vnc_entry e;
+    memset(&e, 0, sizeof(e));
+    e.dir = TRUE;
+    e.name = (const char *)&vc->head[i];
+    e.namelen = 2;
+    if(e.name[1] != ':')
+      break;
+    result = vnc_write_entry(data, &e, time(NULL));
+  }
+  vnc_finish(data, vc);
+  return result;
+}
+
+/* Get the number from decimal digits, -1 for anything else */
+static int ultra_digits(const uint8_t *p, size_t len)
+{
+  int num = 0;
+  while(len--) {
+    if(!ISDIGIT(*p))
+      return -1;
+    num = (num * 10) + (*p++ - '0');
+  }
+  return num;
+}
+
+/* Get the time from the end of a name: "path,MM/DD/YYYY HH:MM". Returns zero
+   if there is none. */
+static time_t ultra_time(const uint8_t *buf, size_t len)
+{
+  const uint8_t *p;
+  int year, month, day, hour, minute;
+  curl_off_t days;
+
+  if(len < ULTRA_TIME_LEN)
+    return 0;
+  p = &buf[len - ULTRA_TIME_LEN];
+  if(p[0] != ',')
+    return 0;
+  month = ultra_digits(&p[1], 2);
+  day = ultra_digits(&p[4], 2);
+  year = ultra_digits(&p[7], 4);
+  hour = ultra_digits(&p[12], 2);
+  minute = ultra_digits(&p[15], 2);
+  if((month < 1) || (month > 12) || (day < 1) || (day > 31) ||
+     (year < 1970) || (hour < 0) || (hour > 23) || (minute < 0) ||
+     (minute > 59))
+    return 0;
+  /* count from March, to have the leap day at the end of the year */
+  if(month < 3) {
+    month += 12;
+    year--;
+  }
+  days = ((curl_off_t)year * 365) + (year / 4) - (year / 100) + (year / 400) +
+    ((((month - 3) * 153) + 2) / 5) + day - 1 - 719468;
+  days = (((days * 24) + hour) * 60 + minute) * 60;
+#if SIZEOF_TIME_T < 8
+  if(days > TIME_T_MAX)
+    return TIME_T_MAX;
+#endif
+  return (time_t)days;
+}
+
+static CURLcode ultra_recv(struct Curl_easy *data, char *buf, size_t len,
+                           size_t *pnread);
+static CURLcode ultra_send(struct Curl_easy *data, const uint8_t *buf,
+                           size_t blen, bool eos, size_t *pnwritten);
+
+/* The reply to a file request, it has the size and time of the file */
+static CURLcode ultra_st_file(struct Curl_easy *data, struct vnc_conn *vc)
+{
+  CURLcode result;
+  uint32_t high;
+  curl_off_t size;
+
+  if(vc->state == VNC_UFILE) {
+    uint32_t code;
+    result = vnc_msg(data, vc, &code);
+    if(result)
+      return result;
+    if(code != ULTRA_FILE_HEADER)
+      return vnc_bad_reply(data, code);
+    if(vc->ulen > sizeof(vc->head) - 4)
+      return ultra_malformed(data);
+    vnc_state(vc, VNC_UFILENAME);
+  }
+  /* the high part of the size is not included in the length */
+  result = vnc_head(data, vc, (size_t)vc->ulen + 4);
+  if(result)
+    return result;
+  high = vnc_get32(&vc->head[vc->ulen]);
+  if((high == 0xffffffff) && (vc->usize == 0xffffffff)) {
+    failf(data, "VNC server failed to open '%s'", vc->path);
+    return CURLE_REMOTE_FILE_NOT_FOUND;
+  }
+  if(high & 0x80000000)
+    return ultra_malformed(data);
+
+  vc->filesize = ((curl_off_t)high << 32) | (curl_off_t)vc->usize;
+  vc->mtime = ultra_time(vc->head, vc->ulen);
+  data->info.filetime = vc->mtime;
+  if(!data->state.range && data->set.timecondition &&
+     !Curl_meets_timecondition(data, vc->mtime)) {
+    vnc_finish(data, vc);
+    return CURLE_OK;
+  }
+  if(data->req.no_body) {
+    vnc_finish(data, vc);
+    return vnc_write_headers(data, vc);
+  }
+  size = vc->filesize;
+  if((data->req.maxdownload >= 0) && (size > data->req.maxdownload))
+    size = data->req.maxdownload;
+  Curl_pgrsSetDownloadSize(data, size);
+
+  data->conn->do_recv = ultra_recv;
+  Curl_xfer_setup_recv(data, -1);
+  vc->transfer = TRUE;
+  vnc_state(vc, VNC_DATA);
+  /* go ahead */
+  return ultra_add(vc, ULTRA_FILE_HEADER, 0, 0, NULL, 0);
+}
+
+static CURLcode ultra_st_offer(struct Curl_easy *data, struct vnc_conn *vc)
+{
+  uint32_t code;
+  CURLcode result = vnc_msg(data, vc, &code);
+  if(result)
+    return result;
+  if((code != ULTRA_CHECKSUMS) && (code != ULTRA_FILE_ACCEPT))
+    return vnc_bad_reply(data, code);
+  vc->skip = (curl_off_t)vc->ulen;
+  if(code == ULTRA_CHECKSUMS)
+    /* of the existing file, for sending only the differences */
+    return CURLE_OK;
+  if(vc->usize == 0xffffffff) {
+    failf(data, "VNC server failed to create '%s'", vc->path);
+    return CURLE_UPLOAD_FAILED;
+  }
+  vnc_start_sending(data, vc, ultra_send);
+  return CURLE_OK;
+}
+
+static CURLcode ultra_recv(struct Curl_easy *data, char *buf, size_t len,
+                           size_t *pnread)
+{
+  struct vnc_conn *vc = Curl_conn_meta_get(data->conn, CURL_META_VNC_CONN);
+  CURLcode result;
+
+  *pnread = 0;
+  if(!vc)
+    return CURLE_FAILED_INIT;
+
+  result = vnc_flush(data, vc);
+  if(result || vc->eos)
+    return result;
+
+  if(!vc->left) {
+    uint32_t code;
+    result = vnc_msg(data, vc, &code);
+    if(result)
+      return result;
+    switch(code) {
+    case ULTRA_FILE_PACKET:
+      if(vc->usize || !vc->ulen)
+        /* no compression was requested and there are no empty blocks */
+        return ultra_malformed(data);
+      vc->left = vc->ulen;
+      break;
+    case ULTRA_FILE_END:
+      if(vc->received < vc->filesize) {
+        failf(data, "VNC file transfer ended with %" FMT_OFF_T
+              " bytes missing", vc->filesize - vc->received);
+        return CURLE_PARTIAL_FILE;
+      }
+      vc->eos = TRUE;
+      return CURLE_OK;
+    case ULTRA_ABORT:
+      failf(data, "VNC server aborted the file transfer");
+      return CURLE_PARTIAL_FILE;
+    default:
+      return vnc_bad_reply(data, code);
+    }
+  }
+  result = vnc_read(data, vc, buf, CURLMIN(len, vc->left), pnread);
+  if(!result) {
+    vc->left -= *pnread;
+    vc->received += (curl_off_t)*pnread;
+  }
+  return result;
+}
+
+/* There is no reply to the end of an upload. Ask for a listing of the
+   directory: it arrives when the server is done with the file and then shows
+   if all of it was stored. */
+static CURLcode ultra_upload_end(struct vnc_conn *vc)
+{
+  const char *slash = strrchr(vc->winpath, '\\');
+  CURLcode result = ultra_add(vc, ULTRA_FILE_END, 0, 0, NULL, 0);
+  if(!result)
+    result = ultra_list(vc, slash ? (size_t)(slash - vc->winpath) + 1 : 0);
+  vc->ack = ULTRA_DIR_PACKET;
+  vc->statting = TRUE;
+  return result;
+}
+
+static CURLcode ultra_verify(struct Curl_easy *data, struct vnc_conn *vc)
+{
+  const char *p;
+
+  if(vc->found && (vc->filesize == data->req.writebytecount +
+                   (curl_off_t)vc->taken)) {
+    infof(data, "VNC upload is verified");
+    return CURLE_OK;
+  }
+  if(vc->failed) {
+    infof(data, "Cannot verify the VNC upload without a directory listing");
+    return CURLE_OK;
+  }
+  if(vc->found) {
+    failf(data, "VNC server stored %" FMT_OFF_T " bytes only", vc->filesize);
+    return CURLE_UPLOAD_FAILED;
+  }
+  for(p = strrchr(vc->path, '/'); p && *p; p++) {
+    if(*p & 0x80) {
+      /* it may be there in another encoding or with other case */
+      infof(data, "Cannot verify the VNC upload with this file name");
+      return CURLE_OK;
+    }
+  }
+  failf(data, "VNC server did not store '%s'", vc->path);
+  return CURLE_UPLOAD_FAILED;
+}
+
+/* Like in tight_send(), the last bytes are not reported as sent before the
+   upload has been verified */
+static CURLcode ultra_send(struct Curl_easy *data, const uint8_t *buf,
+                           size_t blen, bool eos, size_t *pnwritten)
+{
+  struct vnc_conn *vc = Curl_conn_meta_get(data->conn, CURL_META_VNC_CONN);
+  CURLcode result;
+
+  *pnwritten = 0;
+  if(!vc)
+    return CURLE_FAILED_INIT;
+
+  for(;;) {
+    size_t len;
+    size_t i;
+
+    result = vnc_flush(data, vc);
+    if(result)
+      return result;
+
+    if(vc->ack) {
+      result = ultra_st_list(data, vc);
+      if(result)
+        return result;
+      if(!vc->listed)
+        continue;
+      result = ultra_verify(data, vc);
+      if(result)
+        return result;
+      vc->ack = 0;
+      vc->eos = TRUE;
+    }
+    else if(!vc->eos) {
+      /* nothing is expected here except for an error */
+      uint32_t code;
+      result = vnc_msg(data, vc, &code);
+      if(!result) {
+        if(code != ULTRA_ABORT)
+          return vnc_bad_reply(data, code);
+        return ultra_write_failed(data, vc);
+      }
+      if(result != CURLE_AGAIN)
+        return result;
+    }
+
+    DEBUGASSERT(vc->taken <= blen);
+    if(vc->taken == blen) {
+      if(eos && !vc->eos) {
+        result = ultra_upload_end(vc);
+        if(result)
+          return result;
+        continue;
+      }
+      vc->taken = 0;
+      *pnwritten = blen;
+      return CURLE_OK;
+    }
+    if(vc->taken) {
+      *pnwritten = vc->taken;
+      vc->taken = 0;
+      return CURLE_OK;
+    }
+
+    len = CURLMIN(blen, VNC_UPLOAD_BLOCK);
+    for(i = 0; i < len; i += ULTRA_PACKET) {
+      result = ultra_add(vc, ULTRA_FILE_PACKET, 0, 0, &buf[i],
+                         CURLMIN(len - i, ULTRA_PACKET));
+      if(result)
+        return result;
+    }
+    if(eos && (len == blen)) {
+      vc->taken = len;
+      continue;
+    }
+    result = vnc_flush(data, vc);
+    if(result && (result != CURLE_AGAIN))
+      return result;
+    *pnwritten = len;
+    return CURLE_OK;
+  }
 }
 
 static CURLcode vnc_doing(struct Curl_easy *data, bool *done)
@@ -1456,13 +2197,32 @@ static CURLcode vnc_doing(struct Curl_easy *data, bool *done)
     case VNC_LIST:
     case VNC_LISTHEAD:
     case VNC_LISTDATA:
-      result = vnc_st_list(data, vc);
+      result = tight_st_list(data, vc);
       break;
     case VNC_DLSTART:
-      result = vnc_st_dlstart(data, vc);
+      result = tight_st_dlstart(data, vc);
       break;
     case VNC_ULSTART:
-      result = vnc_st_ulstart(data, vc);
+      result = tight_st_ulstart(data, vc);
+      break;
+    case VNC_UACCESS:
+      result = ultra_st_access(data, vc);
+      break;
+    case VNC_ULIST:
+    case VNC_UNEXT:
+    case VNC_UENTRY:
+      result = ultra_st_output(data, vc);
+      break;
+    case VNC_UDRIVES:
+    case VNC_UDRIVELIST:
+      result = ultra_st_drives(data, vc);
+      break;
+    case VNC_UFILE:
+    case VNC_UFILENAME:
+      result = ultra_st_file(data, vc);
+      break;
+    case VNC_UOFFER:
+      result = ultra_st_offer(data, vc);
       break;
     default:
       *done = TRUE;
@@ -1495,6 +2255,30 @@ static CURLcode vnc_parse_path(struct Curl_easy *data, struct vnc_conn *vc)
   return CURLE_OK;
 }
 
+static CURLcode tight_start(struct Curl_easy *data, struct vnc_conn *vc)
+{
+  if(data->state.upload) {
+    if(!vc->can_upload) {
+      failf(data, "VNC server does not allow uploads");
+      return CURLE_REMOTE_ACCESS_DENIED;
+    }
+    if(data->set.remote_append || (data->state.resume_from < 0))
+      return tight_stat(vc);
+    return tight_start_upload(data, vc);
+  }
+
+  if(!vc->can_download) {
+    failf(data, "VNC server does not allow downloads");
+    return CURLE_REMOTE_ACCESS_DENIED;
+  }
+  if(vc->isdir)
+    return tight_list(vc, vc->path, strlen(vc->path));
+  if(data->req.no_body || data->set.timecondition ||
+     (data->state.resume_from < 0))
+    return tight_stat(vc);
+  return tight_start_download(data, vc);
+}
+
 static CURLcode vnc_do(struct Curl_easy *data, bool *done)
 {
   struct vnc_conn *vc = Curl_conn_meta_get(data->conn, CURL_META_VNC_CONN);
@@ -1508,43 +2292,24 @@ static CURLcode vnc_do(struct Curl_easy *data, bool *done)
   if(result)
     return result;
 
-  if(vc->ft == VNC_FT_ULTRA) {
-    failf(data, "Ultra file transfer is not supported yet");
-    return CURLE_NOT_BUILT_IN;
-  }
-
   if(data->state.upload) {
     if(vc->isdir) {
       failf(data, "VNC upload needs a file name at the end of the URL");
       return CURLE_URL_MALFORMAT;
     }
-    if(!vc->can_upload) {
-      failf(data, "VNC server does not allow uploads");
-      return CURLE_REMOTE_ACCESS_DENIED;
-    }
-    if(data->set.remote_append || (data->state.resume_from < 0))
-      result = tight_stat(vc);
-    else
-      result = vnc_start_upload(data, vc);
   }
   else {
-    if(!vc->can_download) {
-      failf(data, "VNC server does not allow downloads");
-      return CURLE_REMOTE_ACCESS_DENIED;
-    }
     result = Curl_range(data);
     if(result)
       return result;
-    if(vc->isdir) {
+    if(vc->isdir)
       data->req.maxdownload = -1; /* ranges are for files */
-      result = tight_list(vc, vc->path, strlen(vc->path));
-    }
-    else if(data->req.no_body || data->set.timecondition ||
-            (data->state.resume_from < 0))
-      result = tight_stat(vc);
-    else
-      result = vnc_start_download(data, vc);
   }
+
+  if(vc->ft == VNC_FT_ULTRA)
+    result = ultra_start(data, vc);
+  else
+    result = tight_start(data, vc);
   if(!result)
     result = vnc_doing(data, done);
   return result;
@@ -1554,8 +2319,8 @@ static CURLcode vnc_do(struct Curl_easy *data, bool *done)
  * The PERFORMING phase: the content of the file
  **************************************************************************/
 
-static CURLcode vnc_recv(struct Curl_easy *data, char *buf, size_t len,
-                         size_t *pnread)
+static CURLcode tight_recv(struct Curl_easy *data, char *buf, size_t len,
+                           size_t *pnread)
 {
   struct vnc_conn *vc = Curl_conn_meta_get(data->conn, CURL_META_VNC_CONN);
   CURLcode result;
@@ -1668,8 +2433,8 @@ static CURLcode tight_upload_data(struct vnc_conn *vc, const uint8_t *buf,
 /* All blocks need to be acknowledged by the server, as does the end of the
    file. The last bytes are not reported as sent before that has happened, as
    the upload would be considered done. */
-static CURLcode vnc_send(struct Curl_easy *data, const uint8_t *buf,
-                         size_t blen, bool eos, size_t *pnwritten)
+static CURLcode tight_send(struct Curl_easy *data, const uint8_t *buf,
+                           size_t blen, bool eos, size_t *pnwritten)
 {
   struct vnc_conn *vc = Curl_conn_meta_get(data->conn, CURL_META_VNC_CONN);
   CURLcode result;
@@ -1718,7 +2483,7 @@ static CURLcode vnc_send(struct Curl_easy *data, const uint8_t *buf,
       return CURLE_OK;
     }
 
-    len = CURLMIN(blen, TIGHT_UPLOAD_BLOCK);
+    len = CURLMIN(blen, VNC_UPLOAD_BLOCK);
     result = tight_upload_data(vc, buf, len);
     if(result)
       return result;
