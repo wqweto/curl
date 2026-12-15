@@ -297,6 +297,7 @@ LIB_CFILES =         \
   urlapi.c           \
   version.c          \
   vnc.c              \
+  vnc_des.c          \
   ws.c
 
 LIB_HFILES =         \
@@ -430,6 +431,7 @@ LIB_HFILES =         \
   urlapi-int.h       \
   urldata.h          \
   vnc.h              \
+  vnc_des.h          \
   ws.h
 
 LIB_RCFILES = libcurl.rc
