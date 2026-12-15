@@ -1141,6 +1141,23 @@ AS_HELP_STRING([--disable-mqtt],[Disable MQTT support]),
     AC_MSG_RESULT(no)
 )
 
+AC_MSG_CHECKING([whether to support vnc])
+AC_ARG_ENABLE(vnc,
+AS_HELP_STRING([--enable-vnc],[Enable VNC support])
+AS_HELP_STRING([--disable-vnc],[Disable VNC support]),
+[ case "$enableval" in
+  no)
+    AC_MSG_RESULT(no)
+    AC_DEFINE(CURL_DISABLE_VNC, 1, [to disable VNC])
+    CURL_DISABLE_VNC=1
+    ;;
+  *)
+    AC_MSG_RESULT(yes)
+    ;;
+  esac ],
+    AC_MSG_RESULT(yes)
+)
+
 AC_MSG_CHECKING([enable curl_global_init_mem debug build])
 AC_ARG_ENABLE(init-mem-debug,
 AS_HELP_STRING([--enable-init-mem-debug],[curl_global_init_mem debug])
@@ -5479,6 +5496,9 @@ if test "$CURL_DISABLE_IPFS" != "1"; then
 fi
 if test "$CURL_DISABLE_RTSP" != "1"; then
   SUPPORT_PROTOCOLS="$SUPPORT_PROTOCOLS RTSP"
+fi
+if test "$CURL_DISABLE_VNC" != "1"; then
+  SUPPORT_PROTOCOLS="$SUPPORT_PROTOCOLS VNC"
 fi
 if test "$CURL_DISABLE_WEBSOCKETS" != "1"; then
   SUPPORT_PROTOCOLS="$SUPPORT_PROTOCOLS WS"

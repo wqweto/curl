@@ -43,5 +43,8 @@ Fetching a telnet URL starts an interactive session where it sends what it
 reads on stdin and outputs what the server sends it.
 ## TFTP
 curl can do TFTP downloads and uploads.
+## VNC
+curl can download and upload files over the file transfer extensions of the RFB
+protocol that TightVNC and UltraVNC servers offer. The traffic is not encrypted.
 ## WS(S)
 WebSocket done over HTTP/1. WSS implies that it works over HTTPS.

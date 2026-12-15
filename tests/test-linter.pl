@@ -199,7 +199,7 @@ sub checkunit {
                 $private = 1;
                 last;
             }
-            elsif(/\bCURLPROTO_(WS|WSS|MQTTS|SOCKS)\b/) {
+            elsif(/\bCURLPROTO_(WS|WSS|MQTTS|SOCKS|VNC)\b/) {
                 $private = 1;
                 last;
             }

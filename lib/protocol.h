@@ -53,6 +53,7 @@ struct easy_pollset;
 #define PORT_SOCKS  1080
 #define PORT_MQTT   1883
 #define PORT_MQTTS  8883
+#define PORT_VNC    5900
 
 /* CURLPROTO_GOPHERS (29) is the highest publicly used protocol bit number,
  * the rest are internal information. If we use higher bits we only do this on
@@ -63,6 +64,7 @@ struct easy_pollset;
 #define CURLPROTO_WSS    ((curl_prot_t)1 << 31)
 #define CURLPROTO_MQTTS  (1LL << 32)
 #define CURLPROTO_SOCKS  (1LL << 33)
+#define CURLPROTO_VNC    (1LL << 34)
 
 #define CURLPROTO_64ALL ((uint64_t)0xffffffffffffffff)
 
@@ -294,6 +296,7 @@ extern const struct Curl_scheme Curl_scheme_socks5;
 extern const struct Curl_scheme Curl_scheme_socks5h;
 extern const struct Curl_scheme Curl_scheme_telnet;
 extern const struct Curl_scheme Curl_scheme_tftp;
+extern const struct Curl_scheme Curl_scheme_vnc;
 extern const struct Curl_scheme Curl_scheme_ws;
 extern const struct Curl_scheme Curl_scheme_wss;
 

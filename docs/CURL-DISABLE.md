@@ -188,6 +188,10 @@ Useful to improve build performance for the `tests/libtest` test tool.
 
 Disable verbose strings and error messages.
 
+## `CURL_DISABLE_VNC`
+
+Disable the VNC (RFB file transfer) protocol.
+
 ## `CURL_DISABLE_WEBSOCKETS`
 
 Disable the WebSocket protocols.

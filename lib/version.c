@@ -358,6 +358,9 @@ static const char * const supported_protocols[] = {
 #ifndef CURL_DISABLE_TFTP
   "tftp",
 #endif
+#ifndef CURL_DISABLE_VNC
+  "vnc",
+#endif
 #ifndef CURL_DISABLE_HTTP
   /* WebSocket support relies on HTTP */
 #ifndef CURL_DISABLE_WEBSOCKETS

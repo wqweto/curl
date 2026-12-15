@@ -39,6 +39,7 @@
 #include "smtp.h"
 #include "telnet.h"
 #include "tftp.h"
+#include "vnc.h"
 #include "ws.h"
 #include "vssh/ssh.h"
 
@@ -406,6 +407,19 @@ const struct Curl_scheme Curl_scheme_tftp = {
   PORT_TFTP,                            /* defport */
 };
 
+const struct Curl_scheme Curl_scheme_vnc = {
+  "vnc",                                /* scheme */
+#ifdef CURL_DISABLE_VNC
+  ZERO_NULL,
+#else
+  &Curl_protocol_vnc,
+#endif
+  CURLPROTO_VNC,                        /* protocol */
+  CURLPROTO_VNC,                        /* family */
+  PROTOPT_USERPWDCTRL,                  /* flags */
+  PORT_VNC,                             /* defport */
+};
+
 const struct Curl_scheme Curl_scheme_ws = {
   "ws",                                 /* scheme */
 #if defined(CURL_DISABLE_WEBSOCKETS) || defined(CURL_DISABLE_HTTP)
@@ -463,6 +477,8 @@ static const struct Curl_scheme *three_letter_scheme(const char *scheme)
     return &Curl_scheme_wss;
   case MKPROT(0, 's', 'c', 'p'):
     return &Curl_scheme_scp;
+  case MKPROT(0, 'v', 'n', 'c'):
+    return &Curl_scheme_vnc;
   }
   return NULL;
 }
