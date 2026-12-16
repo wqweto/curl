@@ -934,6 +934,9 @@ static CURLcode radmin_st_params(struct Curl_easy *data,
   CURLcode result = radmin_recv_plain(data, rc, RADMIN_MAX_SMALL);
   if(result)
     return result;
+  if(rc->msglen == 1)
+    /* only an error code. Some servers send this for an unknown user. */
+    return radmin_refused(data, rc->msg[0]);
   N = srp_find(rc->msg, rc->msglen, SRP_N, RADMIN_N_LEN);
   g = srp_find(rc->msg, rc->msglen, SRP_G, 1);
   salt = srp_find(rc->msg, rc->msglen, SRP_SALT, RADMIN_SALT_LEN);
