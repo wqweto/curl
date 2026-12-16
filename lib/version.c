@@ -339,6 +339,9 @@ static const char * const supported_protocols[] = {
   "pop3s",
 #endif
 #endif
+#ifdef USE_RADMIN
+  "radmin",
+#endif
 #ifndef CURL_DISABLE_RTSP
   "rtsp",
 #endif

@@ -1141,6 +1141,23 @@ AS_HELP_STRING([--disable-mqtt],[Disable MQTT support]),
     AC_MSG_RESULT(no)
 )
 
+AC_MSG_CHECKING([whether to support radmin])
+AC_ARG_ENABLE(radmin,
+AS_HELP_STRING([--enable-radmin],[Enable Radmin support (Windows only)])
+AS_HELP_STRING([--disable-radmin],[Disable Radmin support]),
+[ case "$enableval" in
+  no)
+    AC_MSG_RESULT(no)
+    AC_DEFINE(CURL_DISABLE_RADMIN, 1, [to disable Radmin])
+    CURL_DISABLE_RADMIN=1
+    ;;
+  *)
+    AC_MSG_RESULT(yes)
+    ;;
+  esac ],
+    AC_MSG_RESULT(yes)
+)
+
 AC_MSG_CHECKING([whether to support vnc])
 AC_ARG_ENABLE(vnc,
 AS_HELP_STRING([--enable-vnc],[Enable VNC support])
@@ -5496,6 +5513,10 @@ if test "$CURL_DISABLE_IPFS" != "1"; then
 fi
 if test "$CURL_DISABLE_RTSP" != "1"; then
   SUPPORT_PROTOCOLS="$SUPPORT_PROTOCOLS RTSP"
+fi
+if test "$CURL_DISABLE_RADMIN" != "1" &&
+   test "$curl_cv_native_windows" = "yes" && test "$CURL_HAVE_ZLIB" = "1"; then
+  SUPPORT_PROTOCOLS="$SUPPORT_PROTOCOLS RADMIN"
 fi
 if test "$CURL_DISABLE_VNC" != "1"; then
   SUPPORT_PROTOCOLS="$SUPPORT_PROTOCOLS VNC"

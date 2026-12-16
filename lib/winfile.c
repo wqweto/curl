@@ -250,8 +250,10 @@ CURLcode Curl_winfile_parse_cmds(struct Curl_easy *data, const char *proto,
       result = CURLE_QUOTE_ERROR;
     if(result) {
       if(result == CURLE_QUOTE_ERROR)
-        failf(data, "Bad parameters of %s command '%s', "
-              "absolute paths are required", proto, line);
+        failf(data, "Bad parameters of %s command '%s', %s", proto, line,
+              (cmd->op == WINFILE_MTIME) ?
+              "a date and an absolute path are required" :
+              "absolute paths are required");
       Curl_winfile_free_cmds(cmd);
       return result;
     }
@@ -495,6 +497,27 @@ CURLcode Curl_winfile_write_headers(struct Curl_easy *data, bool dir,
   return result;
 }
 
+/* Read from the start of the data to upload, the part that the server has
+   already */
+CURLcode Curl_winfile_read(struct Curl_easy *data, char *buf, size_t len)
+{
+  while(len) {
+    struct Curl_mapi_guard guard;
+    size_t nread;
+    CURL_CBAPI_START(&guard, data, easy_fread_func);
+    nread = data->state.fread_func(buf, 1, len, data->state.in);
+    CURL_CBAPI_END(&guard);
+    if(!nread || (nread > len)) {
+      /* the special return codes are larger than any valid size */
+      failf(data, "Failed to read the data that is uploaded already");
+      return CURLE_READ_ERROR;
+    }
+    buf += nread;
+    len -= nread;
+  }
+  return CURLE_OK;
+}
+
 /* Skip the first part of the data to upload */
 CURLcode Curl_winfile_seek(struct Curl_easy *data, curl_off_t offset)
 {
@@ -508,20 +531,13 @@ CURLcode Curl_winfile_seek(struct Curl_easy *data, curl_off_t offset)
   }
   if(seekerr == CURL_SEEKFUNC_CANTSEEK) {
     while(offset > 0) {
-      struct Curl_mapi_guard guard;
       char scratch[4 * 1024];
       size_t len = (offset > (curl_off_t)sizeof(scratch)) ?
         sizeof(scratch) : curlx_sotouz(offset);
-      size_t nread;
-      CURL_CBAPI_START(&guard, data, easy_fread_func);
-      nread = data->state.fread_func(scratch, 1, len, data->state.in);
-      CURL_CBAPI_END(&guard);
-      if(!nread || (nread > len)) {
-        /* the special return codes are larger than any valid size */
-        failf(data, "Failed to skip the data that is uploaded already");
-        return CURLE_READ_ERROR;
-      }
-      offset -= (curl_off_t)nread;
+      CURLcode result = Curl_winfile_read(data, scratch, len);
+      if(result)
+        return result;
+      offset -= (curl_off_t)len;
     }
   }
   else if(seekerr != CURL_SEEKFUNC_OK) {

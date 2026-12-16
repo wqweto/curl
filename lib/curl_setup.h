@@ -715,6 +715,11 @@
 #define USE_SSH
 #endif
 
+/* Radmin needs the Windows CryptoAPI and zlib */
+#if !defined(CURL_DISABLE_RADMIN) && defined(_WIN32) && defined(CURL_HAVE_ZLIB)
+#define USE_RADMIN
+#endif
+
 /* GCC <4.6 does not support '#pragma GCC diagnostic push' and does not support
    'pragma GCC diagnostic' inside functions.
    Use CURL_HAVE_DIAG to guard the above in the curl codebase, instead of

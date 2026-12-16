@@ -78,6 +78,7 @@ CURLcode Curl_winfile_write_entry(struct Curl_easy *data, const char *owner,
 CURLcode Curl_winfile_write_headers(struct Curl_easy *data, bool dir,
                                     curl_off_t size, time_t mtime);
 CURLcode Curl_winfile_seek(struct Curl_easy *data, curl_off_t offset);
+CURLcode Curl_winfile_read(struct Curl_easy *data, char *buf, size_t len);
 
 #endif /* !CURL_DISABLE_VNC || USE_RADMIN */
 

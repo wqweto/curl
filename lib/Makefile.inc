@@ -265,6 +265,8 @@ LIB_CFILES =         \
   proxy.c            \
   psl.c              \
   ptrarray.c         \
+  radmin.c           \
+  radmin_crypt.c     \
   rand.c             \
   ratelimit.c        \
   request.c          \
@@ -399,6 +401,8 @@ LIB_HFILES =         \
   proxy.h            \
   psl.h              \
   ptrarray.h         \
+  radmin.h           \
+  radmin_crypt.h     \
   rand.h             \
   ratelimit.h        \
   request.h          \

@@ -39,6 +39,7 @@
 #include "smtp.h"
 #include "telnet.h"
 #include "tftp.h"
+#include "radmin.h"
 #include "vnc.h"
 #include "ws.h"
 #include "vssh/ssh.h"
@@ -407,6 +408,19 @@ const struct Curl_scheme Curl_scheme_tftp = {
   PORT_TFTP,                            /* defport */
 };
 
+const struct Curl_scheme Curl_scheme_radmin = {
+  "radmin",                             /* scheme */
+#ifndef USE_RADMIN
+  ZERO_NULL,
+#else
+  &Curl_protocol_radmin,
+#endif
+  CURLPROTO_RADMIN,                     /* protocol */
+  CURLPROTO_RADMIN,                     /* family */
+  PROTOPT_USERPWDCTRL | PROTOPT_CONN_REUSE, /* flags */
+  PORT_RADMIN,                          /* defport */
+};
+
 const struct Curl_scheme Curl_scheme_vnc = {
   "vnc",                                /* scheme */
 #ifdef CURL_DISABLE_VNC
@@ -553,6 +567,10 @@ static const struct Curl_scheme *six_letter_scheme(const char *scheme)
       return &Curl_scheme_socks4;
     if(curl_strnequal("ocks5", &scheme[1], 5))
       return &Curl_scheme_socks5;
+    break;
+  case 'r':
+    if(curl_strnequal("admin", &scheme[1], 5))
+      return &Curl_scheme_radmin;
     break;
   case 'g':
     if(curl_strnequal("opher", &scheme[1], 5))

@@ -151,6 +151,9 @@
 /* disables VNC */
 #cmakedefine CURL_DISABLE_VNC 1
 
+/* disables Radmin */
+#cmakedefine CURL_DISABLE_RADMIN 1
+
 /* disabled WebSocket */
 #cmakedefine CURL_DISABLE_WEBSOCKETS 1
 

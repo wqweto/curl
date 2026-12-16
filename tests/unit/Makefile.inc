@@ -114,6 +114,7 @@ TESTS_C = \
   unit3308.c \
   unit3400.c \
   unit3428.c \
+  unit3429.c \
   unit3903.c \
   unit4781.c \
   unit4782.c \
