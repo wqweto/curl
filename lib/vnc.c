@@ -30,20 +30,16 @@
 #include "cfilters.h"
 #include "creds.h"
 #include "curl_range.h"
-#include "escape.h"
 #include "multiif.h"
-#include "parsedate.h"
 #include "progress.h"
 #include "select.h"
 #include "sendf.h"
 #include "strcase.h"
 #include "transfer.h"
 #include "url.h"
-#include "curlx/strdup.h"
-#include "curlx/strparse.h"
-#include "curlx/timeval.h"
 #include "vnc.h"
 #include "vnc_des.h"
+#include "winfile.h"
 
 /* meta key for storing protocol meta at connection */
 #define CURL_META_VNC_CONN   "meta:proto:vnc:conn"
@@ -139,10 +135,8 @@
 #define VNC_MAX_CAPS      1024
 #define VNC_MAX_TEXT      1024 /* the rest of an error text is ignored */
 
-#define VNC_MAX_PATH      (64 * 1024) /* in a command */
 #define VNC_MAX_SKIP      100 /* messages to skip in one go */
 #define VNC_MAX_LIST      (16 * 1024 * 1024) /* a directory listing */
-#define VNC_MAX_LINE      (17 * 1024 * 1024) /* a line of output */
 
 /* fits a list with 255 security types, a Windows directory entry and the
    name of a file */
@@ -195,21 +189,6 @@ typedef enum {
   VNC_FT_ULTRA
 } vncft;
 
-typedef enum {
-  VNC_OP_MKDIR,
-  VNC_OP_REMOVE,
-  VNC_OP_RENAME
-} vncop;
-
-/* a command for the server, not a transfer */
-struct vnc_cmd {
-  struct vnc_cmd *next;
-  char *path;
-  char *target;              /* the new name for VNC_OP_RENAME */
-  vncop op;
-  BIT(acceptfail);           /* continue if it fails */
-};
-
 struct vnc_conn {
   vncstate state;
   vncft want_ft;             /* requested with ?ft= in the URL */
@@ -231,8 +210,8 @@ struct vnc_conn {
   unsigned int rects;        /* rectangles left in a framebuffer update */
   char *path;                /* decoded path without a slash at the end */
   char *winpath;             /* Ultra: the path in Windows format */
-  struct vnc_cmd *precmds;   /* commands to run before the transfer */
-  struct vnc_cmd *postcmds;  /* and after it */
+  struct winfile_cmd *precmds; /* commands to run before the transfer */
+  struct winfile_cmd *postcmds; /* and after it */
   struct dynbuf list;        /* directory listing */
   size_t left;               /* bytes left in the current block */
   curl_off_t filesize;       /* size, when 'found' */
@@ -267,17 +246,6 @@ struct vnc_conn {
   BIT(failed);               /* Ultra: there is no listing */
 };
 
-static void vnc_free_cmds(struct vnc_cmd *cmd)
-{
-  while(cmd) {
-    struct vnc_cmd *next = cmd->next;
-    curlx_free(cmd->path);
-    curlx_free(cmd->target);
-    curlx_free(cmd);
-    cmd = next;
-  }
-}
-
 static void vnc_conn_dtor(const void *key, size_t klen, void *entry)
 {
   struct vnc_conn *vc = entry;
@@ -287,8 +255,8 @@ static void vnc_conn_dtor(const void *key, size_t klen, void *entry)
   curlx_dyn_free(&vc->list);
   curlx_free(vc->path);
   curlx_free(vc->winpath);
-  vnc_free_cmds(vc->precmds);
-  vnc_free_cmds(vc->postcmds);
+  Curl_winfile_free_cmds(vc->precmds);
+  Curl_winfile_free_cmds(vc->postcmds);
   curlx_free(vc);
 }
 
@@ -1175,14 +1143,6 @@ static CURLcode tight_download_next(struct Curl_easy *data,
   return result;
 }
 
-struct vnc_entry {
-  curl_off_t size;
-  time_t mtime;
-  const char *name; /* not null-terminated */
-  size_t namelen;
-  bool dir;
-};
-
 static time_t tight_time(const uint8_t *p)
 {
   curl_off_t secs = vnc_get64(p) / 1000;
@@ -1196,7 +1156,7 @@ static time_t tight_time(const uint8_t *p)
 /* Get the next entry of a listing and advance the offset. Returns
    CURLE_WEIRD_SERVER_REPLY if it is malformed. */
 static CURLcode tight_entry(const uint8_t *buf, size_t len, size_t *poffset,
-                            struct vnc_entry *e)
+                            struct winfile_entry *e)
 {
   const uint8_t *p = &buf[*poffset];
   size_t left = len - *poffset;
@@ -1225,7 +1185,7 @@ static CURLcode tight_entry(const uint8_t *buf, size_t len, size_t *poffset,
 
 /* Check if this is the file to find. The name matches regardless of case if
    there is no exact match, like on the server. */
-static void vnc_match_entry(struct vnc_conn *vc, const struct vnc_entry *e,
+static void vnc_match_entry(struct vnc_conn *vc, const struct winfile_entry *e,
                             const char *name)
 {
   bool exact;
@@ -1250,7 +1210,7 @@ static CURLcode tight_stat_search(struct Curl_easy *data, struct vnc_conn *vc)
   uint32_t count;
 
   for(count = vnc_get32(buf); count; count--) {
-    struct vnc_entry e;
+    struct winfile_entry e;
     CURLcode result = tight_entry(buf, len, &offset, &e);
     if(result) {
       failf(data, "Malformed VNC directory listing");
@@ -1265,54 +1225,6 @@ static CURLcode tight_stat_search(struct Curl_easy *data, struct vnc_conn *vc)
  * Output
  **************************************************************************/
 
-/* Write a directory entry in a format similar to "ls -l" */
-static CURLcode vnc_write_entry(struct Curl_easy *data,
-                                const struct vnc_entry *e, time_t now)
-{
-  struct dynbuf line;
-  size_t namepos;
-  CURLcode result = CURLE_OK;
-
-  curlx_dyn_init(&line, VNC_MAX_LINE);
-  if(!data->state.list_only) {
-    struct tm tm;
-    char when[16];
-    if(curlx_gmtime(e->mtime, &tm)) {
-      memset(&tm, 0, sizeof(tm));
-      tm.tm_mday = 1;
-      tm.tm_year = 70;
-    }
-    /* show the year instead of the time when it is more than about half a
-       year away */
-    if((e->mtime <= now) && (now - e->mtime < (time_t)180 * 24 * 3600))
-      curl_msnprintf(when, sizeof(when), "%02d:%02d", tm.tm_hour, tm.tm_min);
-    else
-      curl_msnprintf(when, sizeof(when), "%5d", tm.tm_year + 1900);
-    result = curlx_dyn_addf(&line, "%s    1 vnc      vnc      %12" FMT_OFF_T
-                            " %s %2d %s ",
-                            e->dir ? "drwxrwxrwx" : "-rw-rw-rw-",
-                            e->size, Curl_month[tm.tm_mon], tm.tm_mday, when);
-  }
-  namepos = curlx_dyn_len(&line);
-  if(!result)
-    result = curlx_dyn_addn(&line, e->name, e->namelen);
-  if(!result)
-    result = curlx_dyn_addn(&line, "\n", 1);
-  if(!result) {
-    /* one entry is always one line */
-    char *p = curlx_dyn_ptr(&line);
-    size_t len = curlx_dyn_len(&line);
-    size_t i;
-    for(i = namepos; i < len - 1; i++) {
-      if((unsigned char)p[i] < ' ')
-        p[i] = '?';
-    }
-    result = Curl_client_write(data, CLIENTWRITE_BODY, p, len);
-  }
-  curlx_dyn_free(&line);
-  return result;
-}
-
 static CURLcode tight_write_list(struct Curl_easy *data, struct vnc_conn *vc)
 {
   const uint8_t *buf = curlx_dyn_uptr(&vc->list);
@@ -1322,54 +1234,16 @@ static CURLcode tight_write_list(struct Curl_easy *data, struct vnc_conn *vc)
   time_t now = time(NULL);
 
   for(count = vnc_get32(buf); count; count--) {
-    struct vnc_entry e;
+    struct winfile_entry e;
     CURLcode result = tight_entry(buf, len, &offset, &e);
     if(result)
       failf(data, "Malformed VNC directory listing");
     else
-      result = vnc_write_entry(data, &e, now);
+      result = Curl_winfile_write_entry(data, "vnc", &e, now);
     if(result)
       return result;
   }
   return CURLE_OK;
-}
-
-/* As for FTP, headers are always part of the output */
-static CURLcode vnc_write_header(struct Curl_easy *data, const char *buf,
-                                 size_t len)
-{
-  CURLcode result;
-  bool save = (bool)data->set.include_header;
-  data->set.include_header = TRUE;
-  result = Curl_client_write(data, CLIENTWRITE_HEADER, buf, len);
-  data->set.include_header = save;
-  return result;
-}
-
-/* Show the properties of a file as headers, like for FTP and FILE */
-static CURLcode vnc_write_headers(struct Curl_easy *data, struct vnc_conn *vc)
-{
-  CURLcode result = CURLE_OK;
-  struct tm tm;
-  char header[80];
-  size_t len;
-
-  if(!vc->found_dir) {
-    len = curl_msnprintf(header, sizeof(header),
-                         "Content-Length: %" FMT_OFF_T "\r\n", vc->filesize);
-    result = vnc_write_header(data, header, len);
-  }
-  if(!result && vc->mtime && !curlx_gmtime(vc->mtime, &tm)) {
-    /* format: "Tue, 15 Nov 1994 12:45:26 GMT" */
-    len = curl_msnprintf(header, sizeof(header),
-                         "Last-Modified: %s, %02d %s %4d %02d:%02d:%02d "
-                         "GMT\r\n",
-                         Curl_wkday[tm.tm_wday ? tm.tm_wday - 1 : 6],
-                         tm.tm_mday, Curl_month[tm.tm_mon],
-                         tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
-    result = vnc_write_header(data, header, len);
-  }
-  return result;
 }
 
 /***************************************************************************
@@ -1389,7 +1263,7 @@ static void vnc_not_met(struct Curl_easy *data, struct vnc_conn *vc)
 {
   if(vc->postcmds) {
     infof(data, "Skipping the VNC commands after the transfer");
-    vnc_free_cmds(vc->postcmds);
+    Curl_winfile_free_cmds(vc->postcmds);
     vc->postcmds = NULL;
   }
   vnc_finish(data, vc);
@@ -1405,42 +1279,6 @@ static void vnc_start_sending(struct Curl_easy *data, struct vnc_conn *vc,
   vnc_state(vc, VNC_UPLOAD);
   /* there is nothing to wait for */
   Curl_multi_mark_dirty(data);
-}
-
-/* Skip the first part of the data to upload */
-static CURLcode vnc_seek_input(struct Curl_easy *data, curl_off_t offset)
-{
-  int seekerr = CURL_SEEKFUNC_CANTSEEK;
-
-  if(data->set.seek_func) {
-    struct Curl_mapi_guard guard;
-    CURL_CBAPI_START(&guard, data, easy_seek_func);
-    seekerr = data->set.seek_func(data->set.seek_client, offset, SEEK_SET);
-    CURL_CBAPI_END(&guard);
-  }
-  if(seekerr == CURL_SEEKFUNC_CANTSEEK) {
-    while(offset > 0) {
-      struct Curl_mapi_guard guard;
-      char scratch[4 * 1024];
-      size_t len = (offset > (curl_off_t)sizeof(scratch)) ?
-        sizeof(scratch) : curlx_sotouz(offset);
-      size_t nread;
-      CURL_CBAPI_START(&guard, data, easy_fread_func);
-      nread = data->state.fread_func(scratch, 1, len, data->state.in);
-      CURL_CBAPI_END(&guard);
-      if(!nread || (nread > len)) {
-        /* the special return codes are larger than any valid size */
-        failf(data, "Failed to skip the data that is uploaded already");
-        return CURLE_READ_ERROR;
-      }
-      offset -= (curl_off_t)nread;
-    }
-  }
-  else if(seekerr != CURL_SEEKFUNC_OK) {
-    failf(data, "Could not seek stream");
-    return CURLE_READ_ERROR;
-  }
-  return CURLE_OK;
 }
 
 static CURLcode tight_start_upload(struct Curl_easy *data, struct vnc_conn *vc)
@@ -1472,7 +1310,7 @@ static CURLcode tight_start_upload(struct Curl_easy *data, struct vnc_conn *vc)
         vnc_finish(data, vc);
         return CURLE_OK;
       }
-      result = vnc_seek_input(data, offset);
+      result = Curl_winfile_seek(data, offset);
       if(result)
         return result;
       if(data->state.infilesize > 0)
@@ -1499,7 +1337,8 @@ static CURLcode tight_start_download(struct Curl_easy *data,
     }
     if(data->req.no_body) {
       vnc_finish(data, vc);
-      return vnc_write_headers(data, vc);
+      return Curl_winfile_write_headers(data, (bool)vc->found_dir,
+                                        vc->filesize, vc->mtime);
     }
     if(vc->found_dir) {
       failf(data, "'%s' is a directory, end the URL with a slash to list it",
@@ -1593,7 +1432,7 @@ static CURLcode tight_st_list(struct Curl_easy *data, struct vnc_conn *vc)
 }
 
 static CURLcode vnc_run_cmds(struct Curl_easy *data, struct vnc_conn *vc,
-                             struct vnc_cmd **plist);
+                             struct winfile_cmd **plist);
 static CURLcode tight_recv(struct Curl_easy *data, char *buf, size_t len,
                            size_t *pnread);
 static CURLcode tight_send(struct Curl_easy *data, const uint8_t *buf,
@@ -1679,28 +1518,6 @@ static CURLcode ultra_write_failed(struct Curl_easy *data,
   return CURLE_UPLOAD_FAILED;
 }
 
-/* Convert to a Windows path, directories end with a backslash. The path is
-   empty for the list of drives. */
-static char *ultra_winpath(const char *src, bool isdir)
-{
-  size_t len;
-  size_t i;
-  char *path;
-
-  if(src[1] != '/')
-    src++; /* otherwise this is the start of a network path */
-  len = strlen(src);
-  path = curlx_malloc(len + 2);
-  if(!path)
-    return NULL;
-  for(i = 0; i < len; i++)
-    path[i] = (char)((src[i] == '/') ? '\\' : src[i]);
-  if(isdir && len)
-    path[i++] = '\\';
-  path[i] = 0;
-  return path;
-}
-
 /* Ask for permission. Without it, the server silently ignores everything. */
 static CURLcode ultra_start(struct Curl_easy *data, struct vnc_conn *vc)
 {
@@ -1728,7 +1545,7 @@ static CURLcode ultra_start(struct Curl_easy *data, struct vnc_conn *vc)
     return CURLE_BAD_DOWNLOAD_RESUME;
   }
 
-  vc->winpath = ultra_winpath(vc->path, (bool)vc->isdir);
+  vc->winpath = Curl_winfile_winpath(vc->path, (bool)vc->isdir);
   if(!vc->winpath)
     return CURLE_OUT_OF_MEMORY;
   /* A server that knows this encoding replies with the version of the file
@@ -1812,76 +1629,22 @@ static CURLcode ultra_begin(struct Curl_easy *data, struct vnc_conn *vc)
   return ultra_add(vc, ULTRA_DIR_REQUEST, ULTRA_DIR_DRIVES, 0, NULL, 0);
 }
 
-/* Convert UTF-16 in little-endian order to UTF-8. The output is three bytes
-   for each 16-bit unit at most. Returns its length. */
-static size_t ultra_utf8(const uint8_t *p, size_t units, char *out)
-{
-  unsigned char *o = (unsigned char *)out;
-  size_t i;
-  for(i = 0; i < units; i++) {
-    uint32_t c = p[i * 2] | ((uint32_t)p[(i * 2) + 1] << 8);
-    if(!c)
-      break;
-    if((c >= 0xD800) && (c < 0xE000)) {
-      uint32_t low = 0;
-      if((c < 0xDC00) && (i + 1 < units))
-        low = p[(i * 2) + 2] | ((uint32_t)p[(i * 2) + 3] << 8);
-      if((low >= 0xDC00) && (low < 0xE000)) {
-        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
-        *o++ = (unsigned char)(0xF0 | (c >> 18));
-        *o++ = (unsigned char)(0x80 | ((c >> 12) & 0x3F));
-        *o++ = (unsigned char)(0x80 | ((c >> 6) & 0x3F));
-        *o++ = (unsigned char)(0x80 | (c & 0x3F));
-        i++;
-        continue;
-      }
-      c = 0xFFFD; /* replacement character */
-    }
-    if(c < 0x80)
-      *o++ = (unsigned char)c;
-    else {
-      if(c < 0x800)
-        *o++ = (unsigned char)(0xC0 | (c >> 6));
-      else {
-        *o++ = (unsigned char)(0xE0 | (c >> 12));
-        *o++ = (unsigned char)(0x80 | ((c >> 6) & 0x3F));
-      }
-      *o++ = (unsigned char)(0x80 | (c & 0x3F));
-    }
-  }
-  return (size_t)(o - (unsigned char *)out);
-}
-
-/* Convert a Windows FILETIME: units of 100 nanoseconds since 1601 */
-static time_t ultra_filetime(const uint8_t *p)
-{
-  curl_off_t secs = (curl_off_t)(((uint64_t)vnc_getle32(&p[4]) << 32 |
-                                  vnc_getle32(p)) / 10000000);
-  secs -= 11644473600LL;
-  if(secs < 0)
-    return 0;
-#if SIZEOF_TIME_T < 8
-  if(secs > TIME_T_MAX)
-    return TIME_T_MAX;
-#endif
-  return (time_t)secs;
-}
-
 /* Parse a WIN32_FIND_DATA, which is truncated after the name. 'name' must have
    room for ULTRA_MAX_NAME bytes. */
 static void ultra_entry(const uint8_t *buf, size_t len, bool unicode,
-                        char *name, struct vnc_entry *e)
+                        char *name, struct winfile_entry *e)
 {
   size_t namelen = len - ULTRA_FIND_NAME;
   const uint8_t *p = &buf[ULTRA_FIND_NAME];
 
   e->dir = (buf[0] & ULTRA_ATTR_DIRECTORY) != 0;
-  e->mtime = ultra_filetime(&buf[20]);
+  e->mtime = Curl_winfile_time((uint64_t)vnc_getle32(&buf[24]) << 32 |
+                               vnc_getle32(&buf[20]));
   e->size = (curl_off_t)(vnc_getle32(&buf[28]) & 0x7fffffff) << 32 |
     (curl_off_t)vnc_getle32(&buf[32]);
   e->name = name;
   if(unicode)
-    e->namelen = ultra_utf8(p, namelen / 2, name);
+    e->namelen = Curl_winfile_utf8(p, namelen / 2, FALSE, name);
   else {
     const uint8_t *nul = memchr(p, 0, namelen);
     if(nul)
@@ -1891,7 +1654,7 @@ static void ultra_entry(const uint8_t *buf, size_t len, bool unicode,
   }
 }
 
-static bool ultra_is_dots(const struct vnc_entry *e)
+static bool ultra_is_dots(const struct winfile_entry *e)
 {
   return ((e->namelen == 1) && (e->name[0] == '.')) ||
     ((e->namelen == 2) && (e->name[0] == '.') && (e->name[1] == '.'));
@@ -1936,7 +1699,7 @@ static CURLcode ultra_st_list(struct Curl_easy *data, struct vnc_conn *vc)
   result = vnc_head(data, vc, vc->ulen);
   if(!result) {
     char name[ULTRA_MAX_NAME];
-    struct vnc_entry e;
+    struct winfile_entry e;
     ultra_entry(vc->head, vc->ulen, (vc->uparam & ULTRA_DIR_UNICODE) != 0,
                 name, &e);
     if(ultra_is_dots(&e))
@@ -1944,7 +1707,7 @@ static CURLcode ultra_st_list(struct Curl_easy *data, struct vnc_conn *vc)
     else if(vc->statting)
       vnc_match_entry(vc, &e, strrchr(vc->path, '/') + 1);
     else if(!data->req.no_body)
-      result = vnc_write_entry(data, &e, time(NULL));
+      result = Curl_winfile_write_entry(data, "vnc", &e, time(NULL));
     vnc_state(vc, VNC_UNEXT);
   }
   return result;
@@ -1963,7 +1726,8 @@ static CURLcode ultra_show_dir(struct Curl_easy *data, struct vnc_conn *vc)
     return CURLE_OK;
   }
   vnc_finish(data, vc);
-  return vnc_write_headers(data, vc);
+  return Curl_winfile_write_headers(data, (bool)vc->found_dir,
+                                    vc->filesize, vc->mtime);
 }
 
 static CURLcode ultra_st_output(struct Curl_easy *data, struct vnc_conn *vc)
@@ -2002,14 +1766,14 @@ static CURLcode ultra_st_drives(struct Curl_easy *data, struct vnc_conn *vc)
   if(result)
     return result;
   for(i = 0; !result && !data->req.no_body && (i + 3 < vc->ulen); i += 4) {
-    struct vnc_entry e;
+    struct winfile_entry e;
     memset(&e, 0, sizeof(e));
     e.dir = TRUE;
     e.name = (const char *)&vc->head[i];
     e.namelen = 2;
     if(e.name[1] != ':')
       break;
-    result = vnc_write_entry(data, &e, time(NULL));
+    result = Curl_winfile_write_entry(data, "vnc", &e, time(NULL));
   }
   vnc_finish(data, vc);
   return result;
@@ -2112,7 +1876,8 @@ static CURLcode ultra_st_file(struct Curl_easy *data, struct vnc_conn *vc)
   }
   if(data->req.no_body) {
     vnc_finish(data, vc);
-    return vnc_write_headers(data, vc);
+    return Curl_winfile_write_headers(data, (bool)vc->found_dir,
+                                      vc->filesize, vc->mtime);
   }
   size = vc->filesize;
   if((data->req.maxdownload >= 0) && (size > data->req.maxdownload))
@@ -2338,164 +2103,41 @@ static CURLcode ultra_send(struct Curl_easy *data, const uint8_t *buf,
  * files and directories.
  **************************************************************************/
 
-/* Get the path of a command in the format of the path in the URL: with forward
-   slashes, one of them at the start. The escapes in quotes are those of the
-   SFTP commands. */
-static CURLcode vnc_cmd_path(const char **pp, char **ppath)
-{
-  const char *p = *pp;
-  char quot = 0;
-  struct dynbuf out;
-  size_t len;
-  char *path;
-
-  curlx_str_passblanks(&p);
-  if((*p == '\"') || (*p == '\''))
-    quot = *p++;
-
-  curlx_dyn_init(&out, VNC_MAX_PATH);
-  for(; *p && (quot ? (*p != quot) : !ISBLANK(*p)); p++) {
-    CURLcode result = CURLE_OK;
-    char c = *p;
-    if(quot && (c == '\\')) {
-      c = *++p;
-      if((c != '\'') && (c != '\"') && (c != '\\'))
-        goto fail;
-    }
-    if(ISCNTRL(c))
-      goto fail;
-    if(c == '\\')
-      c = '/';
-    if(!curlx_dyn_len(&out) && (c != '/')) {
-      /* without a slash it has to start with a drive, for an absolute path */
-      if(!ISALPHA(c) || (p[1] != ':') || ((p[2] != '/') && (p[2] != '\\')))
-        goto fail;
-      result = curlx_dyn_addn(&out, "/", 1);
-    }
-    if(!result)
-      result = curlx_dyn_addn(&out, &c, 1);
-    if(result)
-      return result;
-  }
-  if(quot && (*p++ != quot))
-    goto fail;
-  if(*p && !ISBLANK(*p))
-    goto fail;
-  curlx_str_passblanks(&p);
-  *pp = p;
-
-  len = curlx_dyn_len(&out);
-  path = curlx_dyn_ptr(&out);
-  while((len > 1) && (path[len - 1] == '/'))
-    len--;
-  /* not for a drive or the root */
-  if((len < 2) || (path[len - 1] == ':'))
-    goto fail;
-  curlx_dyn_setlen(&out, len);
-  *ppath = curlx_dyn_ptr(&out);
-  return CURLE_OK;
-fail:
-  curlx_dyn_free(&out);
-  return CURLE_QUOTE_ERROR;
-}
-
-/* Add to the end of a list. Takes over the paths. */
-static CURLcode vnc_add_cmd(struct vnc_cmd **plist, vncop op, char *path,
-                            char *target, bool acceptfail)
-{
-  struct vnc_cmd *cmd = curlx_calloc(1, sizeof(*cmd));
-  if(!cmd) {
-    curlx_free(path);
-    curlx_free(target);
-    return CURLE_OUT_OF_MEMORY;
-  }
-  cmd->op = op;
-  cmd->path = path;
-  cmd->target = target;
-  cmd->acceptfail = acceptfail;
-  while(*plist)
-    plist = &(*plist)->next;
-  *plist = cmd;
-  return CURLE_OK;
-}
-
 /* Parse the commands that the user wants. All of them are verified before the
    first one is sent. */
 static CURLcode vnc_parse_cmds(struct Curl_easy *data, struct vnc_conn *vc,
                                struct Curl_frzn_strs *strs,
-                               struct vnc_cmd **plist)
+                               struct winfile_cmd **plist)
 {
-  static const struct {
-    const char *name;
-    vncop op;
-  } ops[] = {
-    { "mkdir", VNC_OP_MKDIR },
-    { "rename", VNC_OP_RENAME },
-    { "rm", VNC_OP_REMOVE },
-    { "rmdir", VNC_OP_REMOVE }
-  };
-  size_t i;
+  const struct winfile_cmd *cmd;
+  CURLcode result = Curl_winfile_parse_cmds(data, "VNC", FALSE, strs, plist);
+  if(result)
+    return result;
 
-  for(i = 0; i < Curl_frzn_strs_count(strs); i++) {
-    const char *cmd = Curl_frzn_strs_get_str(strs, i);
-    const char *p;
-    char *path = NULL;
-    char *target = NULL;
-    bool acceptfail = FALSE;
-    size_t len;
-    size_t n;
-    CURLcode result;
-
-    if(*cmd == '*') {
-      acceptfail = TRUE;
-      cmd++;
-    }
-    len = strcspn(cmd, " \t");
-    for(n = 0; n < CURL_ARRAYSIZE(ops); n++) {
-      if((strlen(ops[n].name) == len) && !memcmp(cmd, ops[n].name, len))
-        break;
-    }
-    if(n == CURL_ARRAYSIZE(ops)) {
-      failf(data, "Unknown VNC command '%s'", cmd);
-      return CURLE_QUOTE_ERROR;
-    }
+  for(cmd = *plist; cmd; cmd = cmd->next) {
     if((vc->ft == VNC_FT_TIGHT) &&
-       !((ops[n].op == VNC_OP_MKDIR) ? vc->can_mkdir :
-         (ops[n].op == VNC_OP_RENAME) ? vc->can_rename : vc->can_remove)) {
-      failf(data, "VNC server does not support '%s'", ops[n].name);
+       !((cmd->op == WINFILE_MKDIR) ? vc->can_mkdir :
+         (cmd->op == WINFILE_RENAME) ? vc->can_rename : vc->can_remove)) {
+      failf(data, "VNC server does not support '%s'",
+            Curl_winfile_cmd_name(cmd));
       return CURLE_QUOTE_ERROR;
     }
-
-    p = cmd + len;
-    result = vnc_cmd_path(&p, &path);
-    if(!result && (ops[n].op == VNC_OP_RENAME))
-      result = vnc_cmd_path(&p, &target);
-    if(!result && *p)
-      result = CURLE_QUOTE_ERROR;
-    if(!result && target && (vc->ft == VNC_FT_ULTRA) &&
-       (strchr(path, '*') || strchr(target, '*')))
+    if((vc->ft == VNC_FT_ULTRA) && cmd->target &&
+       (strchr(cmd->path, '*') || strchr(cmd->target, '*'))) {
       /* this separates the two names in the request */
-      result = CURLE_QUOTE_ERROR;
-    if(result) {
-      if(result == CURLE_QUOTE_ERROR)
-        failf(data, "Bad parameters of VNC command '%s', "
-              "absolute paths are required", cmd);
-      curlx_free(path);
-      curlx_free(target);
-      return result;
+      failf(data, "VNC server cannot rename names with '*'");
+      return CURLE_QUOTE_ERROR;
     }
-    result = vnc_add_cmd(plist, ops[n].op, path, target, acceptfail);
-    if(result)
-      return result;
   }
   return CURLE_OK;
 }
 
-static CURLcode tight_send_cmd(struct vnc_conn *vc, const struct vnc_cmd *cmd)
+static CURLcode tight_send_cmd(struct vnc_conn *vc,
+                               const struct winfile_cmd *cmd)
 {
   CURLcode result =
-    vnc_add32(vc, (cmd->op == VNC_OP_MKDIR) ? TIGHT_MKDIR :
-              (cmd->op == VNC_OP_RENAME) ? TIGHT_RENAME : TIGHT_REMOVE);
+    vnc_add32(vc, (cmd->op == WINFILE_MKDIR) ? TIGHT_MKDIR :
+              (cmd->op == WINFILE_RENAME) ? TIGHT_RENAME : TIGHT_REMOVE);
   if(!result)
     result = tight_add_str(vc, cmd->path, strlen(cmd->path));
   if(!result && cmd->target)
@@ -2503,22 +2145,23 @@ static CURLcode tight_send_cmd(struct vnc_conn *vc, const struct vnc_cmd *cmd)
   return result;
 }
 
-static CURLcode ultra_send_cmd(struct vnc_conn *vc, const struct vnc_cmd *cmd)
+static CURLcode ultra_send_cmd(struct vnc_conn *vc,
+                               const struct winfile_cmd *cmd)
 {
-  char *name = ultra_winpath(cmd->path, FALSE);
+  char *name = Curl_winfile_winpath(cmd->path, FALSE);
   CURLcode result = CURLE_OUT_OF_MEMORY;
 
   if(name && cmd->target) {
     char *source = name;
-    char *target = ultra_winpath(cmd->target, FALSE);
+    char *target = Curl_winfile_winpath(cmd->target, FALSE);
     name = target ? curl_maprintf("%s*%s", source, target) : NULL;
     curlx_free(source);
     curlx_free(target);
   }
   if(name)
     result = ultra_add(vc, ULTRA_COMMAND,
-                       (cmd->op == VNC_OP_MKDIR) ? ULTRA_CMD_MKDIR :
-                       (cmd->op == VNC_OP_RENAME) ? ULTRA_CMD_RENAME :
+                       (cmd->op == WINFILE_MKDIR) ? ULTRA_CMD_MKDIR :
+                       (cmd->op == WINFILE_RENAME) ? ULTRA_CMD_RENAME :
                        ULTRA_CMD_REMOVE, 0, name, strlen(name));
   curlx_free(name);
   return result;
@@ -2526,10 +2169,9 @@ static CURLcode ultra_send_cmd(struct vnc_conn *vc, const struct vnc_cmd *cmd)
 
 /* Wait for the reply to a command */
 static CURLcode vnc_cmd_reply(struct Curl_easy *data, struct vnc_conn *vc,
-                              const struct vnc_cmd *cmd)
+                              const struct winfile_cmd *cmd)
 {
-  const char *what = (cmd->op == VNC_OP_MKDIR) ? "create" :
-    (cmd->op == VNC_OP_RENAME) ? "rename" : "remove";
+  const char *what = Curl_winfile_cmd_verb(cmd);
   uint32_t code;
   bool failed;
   CURLcode result = vnc_msg(data, vc, &code);
@@ -2544,8 +2186,8 @@ static CURLcode vnc_cmd_reply(struct Curl_easy *data, struct vnc_conn *vc,
   }
   else {
     failed = (code == TIGHT_FAILED);
-    if(!failed && (code != ((cmd->op == VNC_OP_MKDIR) ? TIGHT_MKDIR_REPLY :
-                            (cmd->op == VNC_OP_RENAME) ? TIGHT_RENAME_REPLY :
+    if(!failed && (code != ((cmd->op == WINFILE_MKDIR) ? TIGHT_MKDIR_REPLY :
+                            (cmd->op == WINFILE_RENAME) ? TIGHT_RENAME_REPLY :
                             TIGHT_REMOVE_REPLY)))
       return vnc_bad_reply(data, code);
   }
@@ -2567,10 +2209,10 @@ static CURLcode vnc_cmd_reply(struct Curl_easy *data, struct vnc_conn *vc,
 
 /* Run a list of commands. Returns CURLE_AGAIN until all of them are done. */
 static CURLcode vnc_run_cmds(struct Curl_easy *data, struct vnc_conn *vc,
-                             struct vnc_cmd **plist)
+                             struct winfile_cmd **plist)
 {
   while(*plist) {
-    struct vnc_cmd *cmd = *plist;
+    struct winfile_cmd *cmd = *plist;
     CURLcode result = CURLE_OK;
     if(!vc->cmdsent) {
       result = (vc->ft == VNC_FT_ULTRA) ? ultra_send_cmd(vc, cmd) :
@@ -2587,7 +2229,7 @@ static CURLcode vnc_run_cmds(struct Curl_easy *data, struct vnc_conn *vc,
     vc->cmdsent = FALSE;
     *plist = cmd->next;
     cmd->next = NULL;
-    vnc_free_cmds(cmd);
+    Curl_winfile_free_cmds(cmd);
   }
   return CURLE_OK;
 }
@@ -2597,7 +2239,7 @@ static CURLcode vnc_run_cmds(struct Curl_easy *data, struct vnc_conn *vc,
 static CURLcode vnc_make_dirs(struct Curl_easy *data, struct vnc_conn *vc,
                               bool *again)
 {
-  const char *p = vc->path + 1;
+  CURLcode result;
 
   *again = FALSE;
   if(!data->set.ftp_create_missing_dirs || vc->made_dirs ||
@@ -2606,27 +2248,9 @@ static CURLcode vnc_make_dirs(struct Curl_easy *data, struct vnc_conn *vc,
     return CURLE_OK;
   vc->made_dirs = TRUE;
 
-  /* skip the drive or the names of the server and the share */
-  if(*p == '/') {
-    p = strchr(p + 1, '/');
-    if(p)
-      p = strchr(p + 1, '/');
-  }
-  else if(*p && (p[1] == ':'))
-    p += 2;
-
-  while(p && *p) {
-    p = strchr(p + 1, '/');
-    if(p && (p[-1] != '/')) {
-      char *dir = curlx_memdup0(vc->path, (size_t)(p - vc->path));
-      /* it fails for those that exist */
-      CURLcode result = dir ?
-        vnc_add_cmd(&vc->precmds, VNC_OP_MKDIR, dir, NULL, TRUE) :
-        CURLE_OUT_OF_MEMORY;
-      if(result)
-        return result;
-    }
-  }
+  result = Curl_winfile_add_dirs(vc->path, &vc->precmds);
+  if(result)
+    return result;
   if(vc->precmds) {
     infof(data, "Creating the directories for '%s'", vc->path);
     vc->failtext = (vc->ft == VNC_FT_TIGHT);
@@ -2716,41 +2340,20 @@ static CURLcode vnc_doing(struct Curl_easy *data, bool *done)
   return (result == CURLE_AGAIN) ? CURLE_OK : result;
 }
 
-/* Get the file name out of the URL */
-static CURLcode vnc_parse_path(struct Curl_easy *data, struct vnc_conn *vc)
-{
-  size_t len = 0;
-  CURLcode result = Curl_urldecode(data->state.up.path, 0, &vc->path, &len,
-                                   REJECT_CTRL);
-  if(result) {
-    failf(data, "Bad path in VNC URL");
-    return result;
-  }
-  if(!len || (vc->path[0] != '/')) {
-    failf(data, "Bad path in VNC URL");
-    return CURLE_URL_MALFORMAT;
-  }
-  /* a directory has a slash at the end, which is not sent */
-  if(vc->path[len - 1] == '/') {
-    vc->isdir = TRUE;
-    while((len > 1) && (vc->path[len - 1] == '/'))
-      vc->path[--len] = 0;
-  }
-  return CURLE_OK;
-}
-
 static CURLcode vnc_do(struct Curl_easy *data, bool *done)
 {
   struct vnc_conn *vc = Curl_conn_meta_get(data->conn, CURL_META_VNC_CONN);
+  bool isdir;
   CURLcode result;
 
   *done = FALSE;
   if(!vc)
     return CURLE_FAILED_INIT;
 
-  result = vnc_parse_path(data, vc);
+  result = Curl_winfile_url_path(data, "VNC", &vc->path, &isdir);
   if(result)
     return result;
+  vc->isdir = isdir;
 
   if(data->state.upload) {
     if(vc->isdir) {

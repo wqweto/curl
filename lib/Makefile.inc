@@ -298,6 +298,7 @@ LIB_CFILES =         \
   version.c          \
   vnc.c              \
   vnc_des.c          \
+  winfile.c          \
   ws.c
 
 LIB_HFILES =         \
@@ -432,6 +433,7 @@ LIB_HFILES =         \
   urldata.h          \
   vnc.h              \
   vnc_des.h          \
+  winfile.h          \
   ws.h
 
 LIB_RCFILES = libcurl.rc
