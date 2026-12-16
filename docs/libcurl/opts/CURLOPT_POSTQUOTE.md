@@ -10,6 +10,7 @@ See-also:
 Protocol:
   - FTP
   - SFTP
+  - RADMIN
   - VNC
 Added-in: 7.1
 ---
@@ -29,9 +30,9 @@ CURLcode curl_easy_setopt(CURL *handle, CURLOPT_POSTQUOTE,
 
 # DESCRIPTION
 
-Pass a pointer to a linked list of FTP, SFTP or VNC commands to pass to the
-server after your transfer request. The commands are only issued if no error
-occur. The linked list should be a fully valid list of struct curl_slist
+Pass a pointer to a linked list of FTP, SFTP, Radmin or VNC commands to pass
+to the server after your transfer request. The commands are only issued if no
+error occur. The linked list should be a fully valid list of struct curl_slist
 structs properly filled in as described for CURLOPT_QUOTE(3).
 
 Using this option multiple times makes the last set list override the previous

@@ -149,6 +149,11 @@ Disable support for proxies
 Disable the IPFS/IPNS protocols. This affects the curl tool only, where
 IPFS/IPNS protocol support is implemented.
 
+## `CURL_DISABLE_RADMIN`
+
+Disable the Radmin (file transfer) protocol. It is only available on Windows
+and when built with zlib.
+
 ## `CURL_DISABLE_RTSP`
 
 Disable the RTSP protocol.

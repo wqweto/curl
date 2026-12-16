@@ -254,6 +254,7 @@ my %protexists = (
     'LDAP' => 1,
     'MQTT' => 1,
     'POP3' => 1,
+    'RADMIN' => 1,
     'SCP' => 1,
     'SFTP' => 1,
     'SMTP' => 1,

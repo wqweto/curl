@@ -301,6 +301,7 @@ target_link_libraries(my_target PRIVATE CURL::libcurl)
 - `CURL_DISABLE_POP3`:                      Disable POP3. Default: `OFF`
 - `CURL_DISABLE_PROGRESS_METER`:            Disable built-in progress meter. Default: `OFF`
 - `CURL_DISABLE_PROXY`:                     Disable proxy support. Default: `OFF`
+- `CURL_DISABLE_RADMIN`:                    Disable Radmin. Default: `OFF`
 - `CURL_DISABLE_RTSP`:                      Disable RTSP. Default: `OFF`
 - `CURL_DISABLE_SHA512_256`:                Disable SHA-512/256 hash algorithm. Default: `OFF`
 - `CURL_DISABLE_SHUFFLE_DNS`:               Disable shuffle DNS feature. Default: `OFF`

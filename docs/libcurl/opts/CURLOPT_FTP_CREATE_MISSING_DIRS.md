@@ -6,6 +6,7 @@ Section: 3
 Source: libcurl
 Protocol:
   - FTP
+  - RADMIN
   - VNC
 See-also:
   - CURLOPT_FTP_FILEMETHOD (3)
@@ -51,8 +52,8 @@ same server and they all have this option enabled, as then CWD may first fail
 but then another connection does **MKD** before this connection and thus
 **MKD** fails but trying CWD works.
 
-For VNC uploads, libcurl creates the missing directories and tries again if the
-server refuses to create the file.
+For Radmin and VNC uploads, libcurl creates the missing directories and tries
+again if the server refuses to create the file.
 
 # DEFAULT
 

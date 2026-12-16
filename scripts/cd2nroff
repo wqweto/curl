@@ -173,6 +173,7 @@ my %knownprotos = (
     'MQTT' => 1,
     'POP3' => 1,
     'POP3S' => 1,
+    'RADMIN' => 1,
     'RTSP' => 1,
     'SCP' => 1,
     'SFTP' => 1,

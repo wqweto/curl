@@ -29,6 +29,11 @@ topic while uploading/posting equals publishing on a topic.
 ## POP3(S)
 Downloading from a pop3 server means getting an email. With or without using
 TLS.
+## RADMIN
+curl can download and upload files over the encrypted file transfer of Radmin
+Server 3, with a Radmin user. This is only available on Windows. With
+`?delta=1` at the end of the URL, an upload only sends the parts of the file
+that are different on the server.
 ## RTSP
 curl supports RTSP 1.0 downloads.
 ## SCP
