@@ -2,7 +2,7 @@
 c: Copyright (C) Daniel Stenberg, <daniel@haxx.se>, et al.
 SPDX-License-Identifier: curl
 Long: ftp-create-dirs
-Protocols: FTP SFTP
+Protocols: FTP SFTP VNC
 Help: Create the remote dirs if not present
 Category: ftp sftp
 Added: 7.10.7
@@ -15,6 +15,8 @@ Example:
 
 # `--ftp-create-dirs`
 
-When an FTP or SFTP URL/operation uses a path that does not currently exist on
-the server, the standard behavior of curl is to fail. Using this option, curl
-instead attempts to create missing directories.
+When an FTP, SFTP or VNC URL/operation uses a path that does not currently
+exist on the server, the standard behavior of curl is to fail. Using this
+option, curl instead attempts to create missing directories.
+
+For VNC this only applies to uploads.

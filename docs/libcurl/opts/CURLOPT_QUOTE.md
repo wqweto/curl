@@ -12,6 +12,7 @@ See-also:
 Protocol:
   - FTP
   - SFTP
+  - VNC
 Added-in: 7.1
 ---
 
@@ -66,6 +67,17 @@ example, rename with sftp using a quote command like this:
 For SFTP, filenames must be provided within double quotes to embed spaces,
 backslashes, quotes or double quotes. Within double quotes the following
 escape sequences are available for that purpose: \\, \", and \'.
+
+# VNC commands
+
+VNC servers accept the commands **mkdir**, **rename**, **rm** and **rmdir** as
+described for SFTP, with absolute paths encoded as UTF-8. libcurl parses them
+like the SFTP ones. (Added in 8.24.1)
+
+There is a single request to remove files and directories, so that **rm** and
+**rmdir** are the same. What they do exactly depends on the server. UltraVNC
+removes directories with everything in them, accepts wildcards and overwrites
+an existing target of **rename**.
 
 # SFTP commands
 

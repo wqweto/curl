@@ -183,6 +183,7 @@ my %knownprotos = (
     'WS' => 1,
     'WSS' => 1,
     'TLS' => 1,
+    'VNC' => 1,
     'TCP' => 1,
     'QUIC' => 1,
     'All' => 1

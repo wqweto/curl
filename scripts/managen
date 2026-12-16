@@ -261,6 +261,7 @@ my %protexists = (
     'TELNET' => 1,
     'TFTP' => 1,
     'TLS' => 1,
+    'VNC' => 1,
     );
 
 sub protocols {

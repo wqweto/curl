@@ -5,7 +5,7 @@ Long: quote
 Arg: <command>
 Short: Q
 Help: Send command(s) to server before transfer
-Protocols: FTP SFTP
+Protocols: FTP SFTP VNC
 Category: ftp sftp
 Added: 5.3
 Multi: append
@@ -17,10 +17,10 @@ Example:
 
 # `--quote`
 
-Send an arbitrary command to the remote FTP or SFTP server. Quote commands are
-sent BEFORE the transfer takes place (immediately after the initial **PWD**
-command in an FTP transfer, to be exact). To make commands take place after a
-successful transfer, prefix them with a dash '-'.
+Send an arbitrary command to the remote FTP, SFTP or VNC server. Quote
+commands are sent BEFORE the transfer takes place (immediately after the
+initial **PWD** command in an FTP transfer, to be exact). To make commands
+take place after a successful transfer, prefix them with a dash '-'.
 
 (FTP only) To make commands be sent after curl has changed the working
 directory, immediately before the file transfer command(s), prefix the command
@@ -34,7 +34,18 @@ server returns failure for one of the commands, the entire operation is
 aborted.
 
 You must send syntactically correct FTP commands to FTP servers, or one of the
-commands listed below to SFTP servers.
+commands listed below to SFTP and VNC servers.
+
+VNC supports the commands **mkdir**, **rename**, **rm** and **rmdir** with the
+same quoting rules as SFTP. Paths must be absolute and start with a drive, like
+in `C:/dir/file`, or with a slash. Use --head with the URL of a directory to
+only run commands, without a transfer.
+
+What the commands do exactly depends on the server. The protocols have a single
+request to remove files and directories, so that **rm** and **rmdir** are the
+same. UltraVNC servers remove directories **with everything in them**, accept
+wildcards and overwrite an existing target of **rename**. Servers that use the
+Tight file transfer only remove empty directories and do not overwrite.
 
 SFTP is a binary protocol. Unlike for FTP, curl interprets SFTP quote commands
 itself before sending them to the server. Filenames must be provided within

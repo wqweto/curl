@@ -9,6 +9,7 @@ See-also:
   - CURLOPT_QUOTE (3)
 Protocol:
   - FTP
+  - VNC
 Added-in: 7.9.5
 ---
 
@@ -37,6 +38,8 @@ previous ones. Set it to NULL to disable its use again.
 
 While CURLOPT_QUOTE(3) and CURLOPT_POSTQUOTE(3) work for SFTP,
 this option does not.
+
+For VNC, these commands run after those set with CURLOPT_QUOTE(3).
 
 Before libcurl 8.24.0, the list was not copied and needed to be kept around
 until after the transfer has completed. From libcurl 8.24.0 on, the passed
