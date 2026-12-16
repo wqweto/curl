@@ -31,9 +31,12 @@ Downloading from a pop3 server means getting an email. With or without using
 TLS.
 ## RADMIN
 curl can download and upload files over the encrypted file transfer of Radmin
-Server 3, with a Radmin user. This is only available on Windows. With
-`?delta=1` at the end of the URL, an upload only sends the parts of the file
-that are different on the server.
+Server 3. This is only available on Windows. If the server uses Windows
+security, write the domain in front of the user name, like in
+`radmin://domain\user:password@host/` or with `%5C` instead of the backslash.
+Without a backslash the name is the one of a Radmin user. With `?delta=1` at the
+end of the URL, an upload only sends the parts of the file that are different on
+the server.
 ## RTSP
 curl supports RTSP 1.0 downloads.
 ## SCP

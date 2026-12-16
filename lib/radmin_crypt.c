@@ -655,4 +655,104 @@ CURLcode Curl_radmin_srp_finish(struct radmin_crypt *rc,
   return result;
 }
 
+#ifdef USE_WINDOWS_SSPI
+
+/***************************************************************************
+ * Login with a Windows account
+ **************************************************************************/
+
+SECURITY_STATUS Curl_radmin_sspi_start(struct radmin_sspi *rs,
+                                       const char *user, const char *passwd)
+{
+  SEC_WINNT_AUTH_IDENTITY_EX identity;
+  SECURITY_STATUS status;
+  TimeStamp expiry;
+
+  if(Curl_create_sspi_identity(user, passwd, &identity))
+    return SEC_E_INSUFFICIENT_MEMORY;
+  status = Curl_pSecFn->AcquireCredentialsHandle(
+    NULL, CURL_UNCONST(TEXT(SP_NAME_NTLM)), SECPKG_CRED_OUTBOUND, NULL,
+    &identity, NULL, NULL, &rs->cred, &expiry);
+  if(identity.Password)
+    SecureZeroMemory(CURL_UNCONST(identity.Password),
+                     identity.PasswordLength * sizeof(TCHAR));
+  Curl_sspi_free_identity(&identity);
+  rs->have_cred = (status == SEC_E_OK);
+  return status;
+}
+
+SECURITY_STATUS Curl_radmin_sspi_step(struct radmin_sspi *rs,
+                                      const uint8_t *in, size_t inlen,
+                                      uint8_t *out, size_t *outlen)
+{
+  SecBuffer inbuf;
+  SecBuffer outbuf;
+  SecBufferDesc indesc;
+  SecBufferDesc outdesc;
+  SECURITY_STATUS status;
+  unsigned long attrs;
+  TimeStamp expiry;
+
+  inbuf.BufferType = SECBUFFER_TOKEN;
+  inbuf.cbBuffer = (unsigned long)inlen;
+  inbuf.pvBuffer = CURL_UNCONST(in);
+  indesc.ulVersion = SECBUFFER_VERSION;
+  indesc.cBuffers = 1;
+  indesc.pBuffers = &inbuf;
+  outbuf.BufferType = SECBUFFER_TOKEN;
+  outbuf.cbBuffer = (unsigned long)*outlen;
+  outbuf.pvBuffer = out;
+  outdesc.ulVersion = SECBUFFER_VERSION;
+  outdesc.cBuffers = 1;
+  outdesc.pBuffers = &outbuf;
+
+  /* the server can only encrypt the key for the connection if this is
+     requested */
+  status = Curl_pSecFn->InitializeSecurityContext(
+    &rs->cred, in ? &rs->ctx : NULL, NULL,
+    ISC_REQ_CONFIDENTIALITY | ISC_REQ_INTEGRITY | ISC_REQ_REPLAY_DETECT |
+    ISC_REQ_SEQUENCE_DETECT, 0, SECURITY_NATIVE_DREP, in ? &indesc : NULL, 0,
+    &rs->ctx, &outdesc, &attrs, &expiry);
+  if((status == SEC_E_OK) || (status == SEC_I_CONTINUE_NEEDED))
+    rs->have_ctx = TRUE;
+  *outlen = outbuf.cbBuffer;
+  return status;
+}
+
+SECURITY_STATUS Curl_radmin_sspi_key(struct radmin_sspi *rs,
+                                     uint8_t key[RADMIN_AES_KEY],
+                                     const uint8_t *signature, size_t len)
+{
+  uint8_t token[64];
+  SecBuffer bufs[2];
+  SecBufferDesc desc;
+  unsigned long qop;
+
+  if(len > sizeof(token))
+    return SEC_E_INVALID_TOKEN;
+  memcpy(token, signature, len);
+  bufs[0].BufferType = SECBUFFER_DATA;
+  bufs[0].cbBuffer = RADMIN_AES_KEY;
+  bufs[0].pvBuffer = key;
+  bufs[1].BufferType = SECBUFFER_TOKEN;
+  bufs[1].cbBuffer = (unsigned long)len;
+  bufs[1].pvBuffer = token;
+  desc.ulVersion = SECBUFFER_VERSION;
+  desc.cBuffers = 2;
+  desc.pBuffers = bufs;
+  return Curl_pSecFn->DecryptMessage(&rs->ctx, &desc, 0, &qop);
+}
+
+void Curl_radmin_sspi_cleanup(struct radmin_sspi *rs)
+{
+  if(rs->have_ctx)
+    Curl_pSecFn->DeleteSecurityContext(&rs->ctx);
+  if(rs->have_cred)
+    Curl_pSecFn->FreeCredentialsHandle(&rs->cred);
+  rs->have_ctx = FALSE;
+  rs->have_cred = FALSE;
+}
+
+#endif /* USE_WINDOWS_SSPI */
+
 #endif /* USE_RADMIN */

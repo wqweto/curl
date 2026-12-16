@@ -24,6 +24,9 @@
 /*
  * File transfer with Radmin Server 3.x
  *
+ * There are two ways to log in: SRP with a Radmin user and NTLMSSP with a
+ * Windows account. A user name with a backslash selects the second one.
+ *
  * After the login everything is encrypted. A request is a list of
  * type-length-value fields, compressed on its own. The server keeps no state
  * between requests: reads and writes have the path and an offset. It replies
@@ -46,6 +49,7 @@
 #include "select.h"
 #include "sendf.h"
 #include "strcase.h"
+#include "strerror.h"
 #include "transfer.h"
 #include "url.h"
 #include "radmin.h"
@@ -64,6 +68,15 @@
 #define SRP_SALT          0x5000
 #define SRP_PUBLIC        0x6000
 #define SRP_PROOF         0x7000
+
+/* fields of the key after a login with a Windows account */
+#define NTLM_KEY          0x10
+#define NTLM_SIGNATURE    0x20
+
+/* messages of the login with a Windows account */
+#define RADMIN_MSG_NTLM       0x1F
+#define RADMIN_MSG_KEY_SIGNED 0x2B
+#define RADMIN_MSG_KEY        0x2D
 
 /* messages after the login */
 #define RADMIN_MSG_AUTH       0x1A
@@ -126,6 +139,8 @@ typedef enum {
   RADMIN_PARAMS,    /* wait for the parameters of the login */
   RADMIN_PUBLIC,    /* wait for the public value of the server */
   RADMIN_PROOF,     /* wait for the proof of the server */
+  RADMIN_CHALLENGE, /* Windows account: wait for the challenge */
+  RADMIN_KEY,       /* Windows account: wait for the key */
   RADMIN_CIPHER,    /* wait for the encryption to start */
   RADMIN_AUTH,      /* wait for the permission to connect */
   RADMIN_FILES,     /* wait for the file transfer to start */
@@ -136,6 +151,9 @@ struct radmin_conn {
   radmin_connstate state;
   struct radmin_crypt crypt;
   struct radmin_srp srp;     /* cleared after the login */
+#ifdef USE_WINDOWS_SSPI
+  struct radmin_sspi sspi;
+#endif
   uint8_t salt[RADMIN_SALT_LEN];
   z_stream deflater;
   z_stream inflater;         /* one stream for all replies */
@@ -228,6 +246,9 @@ static void radmin_conn_dtor(const void *key, size_t klen, void *entry)
   (void)key;
   (void)klen;
   Curl_radmin_crypt_cleanup(&rc->crypt);
+#ifdef USE_WINDOWS_SSPI
+  Curl_radmin_sspi_cleanup(&rc->sspi);
+#endif
   if(rc->deflating)
     (void)deflateEnd(&rc->deflater);
   if(rc->inflating)
@@ -877,17 +898,27 @@ static const uint8_t *srp_find(const uint8_t *msg, size_t msglen,
   return (val && (len == size)) ? val : NULL;
 }
 
+/* Servers have either Radmin users or Windows accounts. The login does not
+   tell which, so the user name has to do it: domain\user */
+static bool radmin_windows_user(struct Curl_easy *data)
+{
+  return strchr(Curl_creds_user(data->conn->creds), '\\') != NULL;
+}
+
 static CURLcode radmin_login_denied(struct Curl_easy *data)
 {
-  failf(data, "Radmin login denied, check the user name and the password, "
-        "both are case-sensitive");
+  if(radmin_windows_user(data))
+    failf(data, "Radmin login denied, check the domain, the user name and the "
+          "password");
+  else
+    failf(data, "Radmin login denied, check the user name and the password, "
+          "both are case-sensitive");
   return CURLE_LOGIN_DENIED;
 }
 
 static CURLcode radmin_no_auth(struct Curl_easy *data)
 {
-  failf(data, "Unsupported login method of the Radmin server, "
-        "only Radmin security works");
+  failf(data, "Unsupported login method of the Radmin server");
   return CURLE_AUTH_ERROR;
 }
 
@@ -902,6 +933,119 @@ static CURLcode radmin_refused(struct Curl_easy *data, uint32_t code)
     CURLE_AUTH_ERROR : CURLE_REMOTE_ACCESS_DENIED;
 }
 
+#ifdef USE_WINDOWS_SSPI
+static CURLcode radmin_sspi_failed(struct Curl_easy *data,
+                                   SECURITY_STATUS status)
+{
+  char buffer[STRERROR_LEN];
+  failf(data, "Radmin login with a Windows account failed: %s",
+        Curl_sspi_strerror(status, buffer, sizeof(buffer)));
+  return (status == SEC_E_INSUFFICIENT_MEMORY) ?
+    CURLE_OUT_OF_MEMORY : CURLE_AUTH_ERROR;
+}
+
+/* Send the next message of NTLMSSP. 'in' is the one from the server. */
+static CURLcode radmin_send_ntlm(struct Curl_easy *data,
+                                 struct radmin_conn *rc, const uint8_t *in,
+                                 size_t inlen)
+{
+  uint8_t out[1 + RADMIN_MAX_TOKEN];
+  size_t len = RADMIN_MAX_TOKEN;
+  SECURITY_STATUS status =
+    Curl_radmin_sspi_step(&rc->sspi, in, inlen, &out[1], &len);
+  if((status != SEC_E_OK) && (status != SEC_I_CONTINUE_NEEDED))
+    return radmin_sspi_failed(data, status);
+  if(!len)
+    return radmin_malformed(data);
+  out[0] = RADMIN_MSG_NTLM;
+  return radmin_send_plain(rc, out, len + 1);
+}
+
+static CURLcode radmin_start_ntlm(struct Curl_easy *data,
+                                  struct radmin_conn *rc)
+{
+  SECURITY_STATUS status =
+    Curl_radmin_sspi_start(&rc->sspi, Curl_creds_user(data->conn->creds),
+                           Curl_creds_passwd(data->conn->creds));
+  if(status != SEC_E_OK)
+    return radmin_sspi_failed(data, status);
+  rc->state = RADMIN_CHALLENGE;
+  return radmin_send_ntlm(data, rc, NULL, 0);
+}
+
+static CURLcode radmin_st_challenge(struct Curl_easy *data,
+                                    struct radmin_conn *rc)
+{
+  CURLcode result = radmin_recv_plain(data, rc, RADMIN_MAX_SMALL);
+  if(result)
+    return result;
+  if(rc->msglen == 1)
+    return radmin_refused(data, rc->msg[0]);
+  if(rc->msg[0] != RADMIN_MSG_NTLM) {
+    failf(data, "Radmin server does not use Windows accounts");
+    return CURLE_AUTH_ERROR;
+  }
+  rc->state = RADMIN_KEY;
+  return radmin_send_ntlm(data, rc, &rc->msg[1], rc->msglen - 1);
+}
+
+/* The server knows the password or has asked a domain controller if it can
+   encrypt the key */
+static CURLcode radmin_st_key(struct Curl_easy *data, struct radmin_conn *rc)
+{
+  static const uint8_t cipher[] = { RADMIN_MSG_CIPHER };
+  const uint8_t *msg;
+  const uint8_t *val;
+  const uint8_t *key = NULL;
+  const uint8_t *signature = NULL;
+  size_t siglen = 0;
+  size_t msglen;
+  size_t len;
+  uint8_t type;
+  SECURITY_STATUS status;
+  CURLcode result = radmin_recv_plain(data, rc, RADMIN_MAX_SMALL);
+  if(result)
+    return result;
+  if(rc->msglen == 1)
+    return radmin_refused(data, rc->msg[0]);
+  if(rc->msg[0] != RADMIN_MSG_KEY) {
+    if(rc->msg[0] != RADMIN_MSG_KEY_SIGNED)
+      return radmin_malformed(data);
+    failf(data, "Radmin server does not encrypt the key for the connection, "
+          "this is not supported");
+    return CURLE_AUTH_ERROR;
+  }
+
+  msg = &rc->msg[1];
+  msglen = rc->msglen - 1;
+  while(radmin_field(&msg, &msglen, &type, &val, &len)) {
+    if((type == NTLM_KEY) && (len == sizeof(rc->srp.key)))
+      key = val;
+    else if(type == NTLM_SIGNATURE) {
+      signature = val;
+      siglen = len;
+    }
+  }
+  if(!key || !signature || msglen)
+    return radmin_malformed(data);
+  memcpy(rc->srp.key, key, sizeof(rc->srp.key));
+  status = Curl_radmin_sspi_key(&rc->sspi, rc->srp.key, signature, siglen);
+  Curl_radmin_sspi_cleanup(&rc->sspi);
+  if(status != SEC_E_OK)
+    return radmin_sspi_failed(data, status);
+  rc->state = RADMIN_CIPHER;
+  return radmin_send_plain(rc, cipher, sizeof(cipher));
+}
+#else
+static CURLcode radmin_start_ntlm(struct Curl_easy *data,
+                                  struct radmin_conn *rc)
+{
+  (void)rc;
+  failf(data, "Radmin logins with a Windows account need SSPI");
+  return CURLE_NOT_BUILT_IN;
+}
+#endif
+
 static CURLcode radmin_st_boot(struct Curl_easy *data, struct radmin_conn *rc)
 {
   static const uint8_t expect[] = { 0x27, 0, 0, 0, 0 };
@@ -913,6 +1057,9 @@ static CURLcode radmin_st_boot(struct Curl_easy *data, struct radmin_conn *rc)
   if((rc->msglen != sizeof(expect)) ||
      memcmp(rc->msg, expect, sizeof(expect)))
     return radmin_no_auth(data);
+
+  if(radmin_windows_user(data))
+    return radmin_start_ntlm(data, rc);
 
   result = radmin_utf16(data, Curl_creds_user(data->conn->creds), TRUE,
                         &user, &len);
@@ -934,9 +1081,15 @@ static CURLcode radmin_st_params(struct Curl_easy *data,
   CURLcode result = radmin_recv_plain(data, rc, RADMIN_MAX_SMALL);
   if(result)
     return result;
-  if(rc->msglen == 1)
-    /* only an error code. Some servers send this for an unknown user. */
+  if(rc->msglen == 1) {
+    /* only an error code */
+    if(rc->msg[0] == RADMIN_ERR_LOGIN) {
+      failf(data, "Radmin login denied, the server may need a Windows "
+            "account: domain\\user");
+      return CURLE_LOGIN_DENIED;
+    }
     return radmin_refused(data, rc->msg[0]);
+  }
   N = srp_find(rc->msg, rc->msglen, SRP_N, RADMIN_N_LEN);
   g = srp_find(rc->msg, rc->msglen, SRP_G, 1);
   salt = srp_find(rc->msg, rc->msglen, SRP_SALT, RADMIN_SALT_LEN);
@@ -1104,6 +1257,14 @@ static CURLcode radmin_connecting(struct Curl_easy *data, bool *done)
     case RADMIN_PROOF:
       result = radmin_st_proof(data, rc);
       break;
+#ifdef USE_WINDOWS_SSPI
+    case RADMIN_CHALLENGE:
+      result = radmin_st_challenge(data, rc);
+      break;
+    case RADMIN_KEY:
+      result = radmin_st_key(data, rc);
+      break;
+#endif
     case RADMIN_CIPHER:
       result = radmin_st_cipher(data, rc);
       break;
